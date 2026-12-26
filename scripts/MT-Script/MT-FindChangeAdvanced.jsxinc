@@ -1,0 +1,505 @@
+/* Advanced FindChange UI. FileTools owns all MTEF interpretation and edits.
+   The dialog keeps one bounded result page and small exact-record selections.
+   Apply closes this dialog before the existing MTGate Convert is launched. */
+(function () {
+    // Модуль загружается через $.evalFile и имеет собственную область видимости.
+    var mtHostVersion = parseFloat(app.version);
+    var mtUseListGroup = mtHostVersion >= 7.5 && mtHostVersion < 9 && File.fs === 'Windows';
+
+
+    function copy(object) {
+        var out = {}, key;
+        for (key in object) if (Object.prototype.hasOwnProperty.call(object, key)) out[key] = object[key];
+        return out;
+    }
+    function number(text, label) {
+        if (!/^\d+$/.test(String(text)) || Number(text) > 1000000) throw Error(label + ': 0–1000000');
+        return Number(text);
+    }
+    function bmp(text, exactlyOne) {
+        if (typeof text !== 'string' || text.length > 65536 || /[\x00\uD800-\uDFFF\uFFFE\uFFFF]/.test(text) || (exactlyOne && (text.length !== 1 || /[\x00-\x1F\x7F-\x9F\uE000-\uF8FF]/.test(text)))) throw Error('Use supported Unicode BMP text without NUL or surrogate characters.');
+        return text;
+    }
+    function degreeText(text) {
+        bmp(text,false);
+        if (!text.length || text.length>256 || /[\x00-\x1F\x7F-\x9F\uE000-\uF8FF]/.test(text)) throw Error('Root degree requires 1–256 supported BMP characters.');
+        return text;
+    }
+    function hex(code) { return code < 0 || code === undefined ? '—' : 'U+' + ('0000' + Number(code).toString(16).toUpperCase()).slice(-4); }
+    function mtHex(code) { return code < 0 || code === undefined ? '—' : '0x' + ('0000' + Number(code).toString(16).toUpperCase()).slice(-4); }
+    function printable(value, depth) {
+        var out = [], i, key;
+        depth = depth || 0;
+        if (depth > 8) return '…';
+        if (value === undefined || value === null) return '—';
+        if (typeof value !== 'object') return String(value);
+        if (value instanceof Array) { for (i = 0; i < value.length; i++) out.push(printable(value[i], depth + 1)); return out.join(', '); }
+        for (key in value) if (Object.prototype.hasOwnProperty.call(value, key)) out.push(key + ': ' + printable(value[key], depth + 1));
+        return out.join('; ');
+    }
+    function compatible(transform, source) {
+        var list = transform.source instanceof Array ? transform.source : [transform.source], i;
+        for (i = 0; i < list.length; i++) if (list[i] === source) return true;
+        return false;
+    }
+    function show(services) {
+        var text = services.text, catalog, win;
+        try { catalog=services.catalog(); }
+        catch (catalogError) {
+            services.log(catalogError); services.fatal(catalogError);
+            services.alert(services.errorText(catalogError),'MT-Script',true);
+            // Return to Main's normal completion path so any earlier prepared
+            // formulas still reach the existing Convert queue.
+            return {applied:false,stop:true};
+        }
+        win = new Window('dialog', 'MT-Script');
+        var outcome = {applied:false, stop:false}, selections = [{}, {}, {}], states = [], selectedCount = [0, 0, 0];
+        var scopeIds = [], formulaIndex = 0, page = 0, pageOffsets = [0], busy = false, activeTab = 0, loaded = null;
+        var scopeRow, scopeList, tabs, status, navigation, previousFormula, nextFormula, previousPage, nextPage, nextMatch, reload, closeButton, i;
+        var inspector, queryUI, transforms, selectButton, unselectButton, clearButton, previewButton, selectionLabel;
+        var styleItems = [[text('Keep each original style','Сохранить стиль каждой записи'),30],['Math',31],['Text',1],['Function',2],['Variable',3],['Greek-Symbol',32],['Vector-Matrix',7],['User1',9],['User2',10]];
+        function t(en, ru) { return text(en, ru); }
+        function group(parent, vertical) { var g=parent.add('group'); g.orientation=vertical ? 'column':'row'; g.alignChildren=vertical ? 'fill':'center'; return g; }
+        function label(parent, value) { return parent.add('statictext', undefined, value); }
+        function edit(parent, value, width) { var e=parent.add('edittext', undefined, value || ''); e.characters=width || 16; return e; }
+        function dropdown(parent, items, selected) { var c=parent.add('dropdownlist'), n; for(n=0;n<items.length;n++) c.add('item',items[n]); if(items.length) c.selection=selected || 0; return c; }
+        function chosen(c) { return c.selection ? c.selection.index : 0; }
+        function value(c, a) { return a[chosen(c)]; }
+        function selectedRows(list) { if (!list.selection) return []; return Object.prototype.toString.call(list.selection)==='[object Array]' ? list.selection : [list.selection]; }
+        function templateControl(parent, includeAny) {
+            var control=parent.add('dropdownlist'), entries=[], n, entry;
+            for(n=0;n<catalog.templates.length;n++) { entry=catalog.templates[n]; if(includeAny || entry.id!=='any') { entries.push(entry); control.add('item',entry.label); } }
+            control.selection=0; control.preferredSize.width=210; control.fcEntries=entries; return control;
+        }
+        function templateId(control) { return control.fcEntries[chosen(control)].id; }
+        function fillSlots(control, target, allowAny) {
+            var selectedTemplate=control.fcEntries[chosen(control)], slots=selectedTemplate.slots, n, m, seen={};
+            if(selectedTemplate.id==='any') {
+                slots=[];
+                for(n=0;n<catalog.templates.length;n++) for(m=0;m<catalog.templates[n].slots.length;m++) {
+                    var role=catalog.templates[n].slots[m];
+                    if(!seen['$'+role.id]) { seen['$'+role.id]=true; slots.push(role); }
+                }
+            }
+            target.removeAll(); target.fcSlots=[];
+            if(allowAny) { target.add('item',t('Any slot','Любой слот')); target.fcSlots.push('any'); }
+            for(n=0;n<slots.length;n++) { target.add('item',slots[n].label); target.fcSlots.push(slots[n].id); }
+            if(!target.items.length) { target.add('item',t('No editable slot schema','Нет схемы редактируемых слотов')); target.fcSlots.push('any'); }
+            target.selection=0; target.preferredSize.width=210;
+        }
+        function slotId(control) { return control.fcSlots[chosen(control)]; }
+        function showError(error) {
+            services.log(error);
+            if(services.fatal(error)) { outcome.stop=true; services.alert(services.errorText(error),'MT-Script',true); win.close(0); }
+            else services.alert(services.errorText(error),'MT-Script',true);
+        }
+        function run(action, useBatchControls) {
+            if(busy) return;
+            busy=true;
+            if(!useBatchControls) win.enabled=false;
+            try { action(); }
+            catch(error) { showError(error); }
+            finally { if(!useBatchControls && !outcome.stop && !outcome.applied) win.enabled=true; busy=false; }
+        }
+        function makeBatchControls(window, title) {
+            // Keep Cancel in the active modal window processed by Window.update().
+            var slot=window.add('group'); slot.orientation='stack'; slot.alignChildren=['left','center'];
+            var actions=group(slot), progress=group(slot), caption=label(progress,title);
+            caption.characters=52;
+            var bar=progress.add('progressbar',undefined,0,1); bar.preferredSize=[190,18];
+            var button=progress.add('button',undefined,t('Cancel','Отмена'));
+            var controls={slot:slot,actions:actions,progress:progress,caption:caption,bar:bar,button:button,title:title,running:false,cancelled:false};
+            progress.visible=false;
+            button.onClick=function(){
+                if(!controls.running || controls.cancelled) return;
+                controls.cancelled=true;
+                button.enabled=false;
+            };
+            window.onClose=function(){
+                if(!controls.running) return true;
+                button.onClick();
+                return false;
+            };
+            return controls;
+        }
+        function runBatch(window, controls, normalCancel, total, step) {
+            if(!total) return true;
+            var disabled=[], child, n, now, lastPaint, canPaint=true;
+            controls.cancelled=false; controls.running=true;
+            try {
+                if (mtHostVersion >= 6 && mtHostVersion < 7 && File.fs === 'Windows') {
+                    // В ScriptUI CS4 для Windows чтение Window.children удерживает окно в памяти.
+                    // Оба диалога передают свои элементы в порядке создания, исключая группу прогресса.
+                    var siblings = controls.batchSiblings;
+                    for (n = 0; n < siblings.length; n++) {
+                        child = siblings[n];
+                        if (child.enabled) {
+                            disabled.push(child);
+                            child.enabled = false;
+                        }
+                    }
+                } else {
+                    for(n=0;n<window.children.length;n++) {
+                        child=window.children[n];
+                        if(child!==controls.slot && child.enabled) { disabled.push(child); child.enabled=false; }
+                    }
+                }
+                controls.actions.enabled=false; controls.actions.visible=false;
+                controls.button.enabled=true; controls.progress.visible=true;
+                controls.bar.value=0; controls.bar.maxvalue=total;
+                window.cancelElement=controls.button;
+                for(n=0;n<total;n++) {
+                    now=new Date().getTime();
+                    if(canPaint && (n===0 || now<lastPaint || now-lastPaint>=150)) {
+                        try {
+                            controls.caption.text=controls.title+' '+n+' / '+total;
+                            controls.bar.value=n;
+                            window.update(); lastPaint=now;
+                        } catch(uiError) { canPaint=false; services.log(uiError); }
+                    }
+                    if(controls.cancelled) return false;
+                    if(step(n)===false) return true;
+                }
+                return true;
+            } finally {
+                controls.running=false;
+                window.cancelElement=normalCancel;
+                controls.progress.visible=false;
+                controls.actions.visible=true; controls.actions.enabled=true;
+                for(n=0;n<disabled.length;n++) disabled[n].enabled=true;
+            }
+        }
+        win.orientation='column'; win.alignChildren='fill'; win.spacing=8; win.margins=12;
+        scopeRow=group(win); label(scopeRow,t('Scope','Область'));
+        scopeList=dropdown(scopeRow,[t('Current equation','Текущая формула'),t('Selected equations','Выделенные формулы'),t('Current and remaining','Текущая и оставшиеся')],2);
+        scopeList.helpTip=t('Changing scope clears all marked records.','Смена области убирает все отметки записей.');
+        label(scopeRow,t('Queued formulas are excluded.','Уже подготовленные формулы исключены.'));
+        tabs=win.add('tabbedpanel'); tabs.preferredSize=[970,460]; tabs.alignChildren='fill';
+        function resultPanel(tab) {
+            var list=tab.add('listbox',undefined,[],{numberOfColumns:5,showHeaders:true,columnTitles:[t('Record','Запись'),t('Symbol / template','Символ / шаблон'),'MTCode',t('Location','Расположение'),t('Reason','Причина')],columnWidths:[60,140,80,370,250],multiselect:true});
+            list.preferredSize=[925,145];
+            var details=tab.add('edittext',undefined,'',{multiline:true,readonly:true,scrolling:true}); details.preferredSize=[925,85];
+            list.onChange=function(){ var selected=selectedRows(list), row=selected.length ? selected[0].fcRow : null; details.text=row ? detailsText(row):''; };
+            list.onDoubleClick=function(){ if(loaded) run(function(){services.focus(loaded.snapshot);}); };
+            return {list:list,details:details};
+        }
+        function detailsText(row) {
+            return row.path+'\n'+t('Category: ','Категория: ')+row.category+'; '+t('Editable: ','Редактируется: ')+(row.editable ? t('yes','да'):t('no','нет'))+'\n'+
+                'MTCode: '+(row.mtCode !== undefined ? mtHex(row.mtCode):mtHex(row.code))+'; Unicode: '+(row.unicode ? row.unicode+' ('+hex(row.unicode.charCodeAt(0))+')':t('not established','не установлен'))+'\n'+
+                t('Font: ','Шрифт: ')+printable(row.font)+'; '+t('Encoding: ','Кодировка: ')+printable(row.encoding)+'; Typeface: '+printable(row.typeface)+'\n'+
+                (row.metadataTruncated ? t('Displayed font/encoding metadata is shortened. Original lengths: font ','Показанные сведения о шрифте/кодировке сокращены. Исходная длина: шрифт ')+printable(row.fontNameLength)+t(', encoding ',', кодировка ')+printable(row.encodingNameLength)+'\n':'')+
+                'FONT8: '+printable(row.hasFont8)+'; FONT16: '+printable(row.hasFont16)+'; '+t('Glyph position: ','Позиция глифа: ')+printable(row.fontPosition)+'\n'+
+                t('Size: ','Размер: ')+printable(row.size)+'; '+t('Color: ','Цвет: ')+printable(row.color)+'; Nudge: '+printable(row.nudgeBytes)+'; '+t('Embellishments: ','Украшения: ')+printable(row.embellishments)+'\n'+
+                t('Context: ','Контекст: ')+printable(row.context)+'\n'+printable(row.reason);
+        }
+        // Inspector: classification is server evidence, not a promise to detect every rendered diamond.
+        var inspectTab=tabs.add('tab',undefined,t('Symbol inspector','Инспектор символов')); inspectTab.orientation='column'; inspectTab.alignChildren='fill';
+        var ir=group(inspectTab), inspectFilter=dropdown(ir,[t('Needs attention','Требуют внимания'),t('Confirmed problems','Подтверждённые проблемы'),t('All characters','Все символы')],0);
+        var includeService=ir.add('checkbox',undefined,t('Show template service glyphs','Показать служебные знаки шаблонов'));
+        label(inspectTab,t('A rendered diamond may have no recoverable original code. MTCode and Unicode are shown separately.','По ромбику исходный символ может быть невосстановим. MTCode и Unicode показаны раздельно.'));
+        inspector=resultPanel(inspectTab);
+        var replaceRow=group(win); label(replaceRow,t('Replace selected with','Заменить отмеченные на'));
+        var replacement=edit(replaceRow,'',8), replacementCode=edit(replaceRow,'',8), setCode=replaceRow.add('button',undefined,t('Use U+ code','Вставить U+ код'));
+        replacementCode.helpTip='Example: U+03B1';
+        setCode.onClick=function(){ run(function(){ var m=/^(?:U\+|0x)?([0-9A-Fa-f]{1,4})$/.exec(replacementCode.text); if(!m) throw Error(t('Enter a BMP code, for example U+03B1.','Введите код BMP, например U+03B1.')); replacement.text=bmp(String.fromCharCode(parseInt(m[1],16)),true); }); };
+        var replaceOptions=replaceRow, replaceStyle=dropdown(replaceOptions,(function(){var a=[],n;for(n=0;n<styleItems.length;n++)a.push(styleItems[n][0]);return a;}()),0);
+        var replaceColor=dropdown(replaceOptions,[t('Preserve hue; CMYK','Сохранить оттенок; CMYK'),t('Black CMYK (0, 0, 0, 100)','Чёрный CMYK (0, 0, 0, 100)')],0);
+        var replacementHelp=label(win,t('One ordinary character → one BMP character. Geometry glyphs are changed with templates.','Один обычный символ → один BMP-символ. Знаки геометрии изменяются через шаблоны.'));
+        // Slot query: a path and same-owner conditions are structured objects, never parsed LaTeX.
+        var queryTab=tabs.add('tab',undefined,t('Slot search','Поиск по слотам')); queryTab.orientation='column'; queryTab.alignChildren='fill';
+        var qr=group(queryTab); label(qr,t('Find','Найти'));
+        var queryKind=dropdown(qr,[t('Characters in slots','Символы в слотах'),t('Templates by slot content','Шаблоны по содержимому слотов'),t('Slots / empty states','Слоты / пустота')],0);
+        var queryText=edit(qr,'',22);
+        var qtemplate=templateControl(qr,true), qslot=qr.add('dropdownlist'); fillSlots(qtemplate,qslot,true);
+        var qr2=group(queryTab), nested=qr2.add('checkbox',undefined,t('Include nested structures','Включая вложенные конструкции')); nested.value=true;
+        var empty=dropdown(qr2,[t('Any slot state','Любое состояние'),t('Empty','Пустой'),t('Whitespace only','Только пробелы'),t('Inactive / absent','Отключён / отсутствует')],0);
+        var qstyle=dropdown(qr2,[t('Any style','Любой стиль'),'Math','Text','Function','Variable','Greek-Symbol','Vector-Matrix','User1','User2'],0);
+        var qsize=dropdown(qr2,[t('Any size','Любой размер'),'Full','Subscript','Sub Subscript','Symbol','Sub Symbol','User1','User2',t('Other size','Другой размер')],0);
+        var coords=group(queryTab); label(coords,t('Row / column / pile line (0 = any)','Строка / столбец / строка PILE (0 = любая)'));
+        var qrow=edit(coords,'0',5), qcol=edit(coords,'0',5), qline=edit(coords,'0',5);
+        var pathButton=coords.add('button',undefined,t('Refine path...','Уточнить путь…')), conditionsButton=coords.add('button',undefined,t('Slot conditions...','Условия по слотам…'));
+        var queryDescription=label(queryTab,t('No path or additional conditions.','Без пути и дополнительных условий.')); queryDescription.characters=115;
+        var useTemplateResults=queryTab.add('button',undefined,t('Mark selected templates for transformation','Отметить выбранные шаблоны для преобразования'));
+        queryUI=resultPanel(queryTab); var pathSteps=[], conditions=[];
+        qtemplate.onChange=function(){ fillSlots(qtemplate,qslot,true); invalidate(); };
+        function describeQuery() { queryDescription.text=t('Path steps: ','Шагов пути: ')+pathSteps.length+'; '+t('conditions on the same owner: ','условий одного шаблона: ')+conditions.length; }
+        function editCriteria(mode) {
+            var dialog=new Window('dialog','MT-Script');
+            dialog.orientation='column'; dialog.alignChildren='fill';
+            label(dialog,mode==='path' ? t('First step anchors anywhere; later steps are relative to the preceding slot.','Первый шаг находится в любом месте; следующие — относительно предыдущего слота.'):t('All conditions must be satisfied by the same candidate template.','Все условия должны выполняться для одного выбранного шаблона.'));
+            var list;
+            if (mtUseListGroup) {
+                // В CS5.5 и CS6 под Windows 10 ScriptUI требует промежуточный контейнер
+                // между окном и ListBox. Группа без отступов сохраняет размеры
+                // списка. Добавление и удаление условий работают с тем же list.
+                var listGroup = dialog.add('group');
+                listGroup.orientation = 'column';
+                listGroup.alignChildren = 'fill';
+                listGroup.margins = 0;
+                list = listGroup.add('listbox', undefined, []);
+            } else {
+                list=dialog.add('listbox',undefined,[]);
+            }
+            list.preferredSize=[760,170];
+            var editRow=group(dialog), template=templateControl(editRow,true), slot=editRow.add('dropdownlist'); fillSlots(template,slot,true);
+            var relation=dropdown(editRow,mode==='path' ? [t('Direct child','Непосредственно'),t('At any depth','На любой глубине')]:[t('Contains','Содержит'),t('Equals','Равно'),t('Empty','Пусто'),t('Whitespace only','Только пробелы'),t('Inactive','Отключён')],0);
+            var content=edit(editRow,'',18), children=editRow.add('checkbox',undefined,t('Nested','Вложенные')); children.value=true; content.enabled=mode!=='path'; children.enabled=mode!=='path';
+            var cells=group(dialog); label(cells,t('Row / column / pile line','Строка / столбец / строка PILE')); var rr=edit(cells,'0',4), cc=edit(cells,'0',4), ll=edit(cells,'0',4);
+            var buttons=group(dialog), add=buttons.add('button',undefined,t('Add step / condition','Добавить шаг / условие')), remove=buttons.add('button',undefined,t('Remove selected','Удалить выбранное')), done=buttons.add('button',undefined,t('Use','Использовать'));
+            buttons.add('button',undefined,t('Cancel','Отмена'),{name:'cancel'});
+            var source=mode==='path' ? pathSteps:conditions, draft=[], n;
+            for(n=0;n<source.length;n++) draft.push(copy(source[n]));
+            function display() { list.removeAll(); for(var j=0;j<draft.length;j++) list.add('item',(j+1)+'. '+printable(draft[j])); }
+            if(mode==='conditions') {
+                for(n=0;n<template.fcEntries.length;n++) if(template.fcEntries[n].id===templateId(qtemplate)) { template.selection=n; break; }
+                template.enabled=false; fillSlots(template,slot,true);
+            }
+            relation.onChange=function(){ if(mode==='conditions') { content.enabled=chosen(relation)<2; if(!content.enabled) content.text=''; } };
+            template.onChange=function(){ fillSlots(template,slot,true); };
+            add.onClick=function(){ try {
+                if(draft.length>=32) throw Error(t('Maximum 32 steps or conditions.','Максимум 32 шага или условия.'));
+                var item={slot:slotId(slot),row:number(rr.text,'row'),col:number(cc.text,'col'),line:number(ll.text,'line')};
+                if(mode==='path') { item.template=templateId(template); item.relation=chosen(relation)===0 ? 'direct':'descendant'; }
+                else { item.op=['contains','equals','empty','whitespace','inactive'][chosen(relation)]; item.text=chosen(relation)<2 ? bmp(content.text,false):''; item.includeNested=!!children.value; if(chosen(relation)<2 && !item.text) throw Error(t('A text condition requires nonempty text.','Текстовое условие требует непустой текст.')); }
+                draft.push(item); display();
+            } catch(error){services.alert(services.errorText(error), 'MT-Script', true);} };
+            remove.onClick=function(){ if(list.selection) { draft.splice(list.selection.index,1); display(); } };
+            done.onClick=function(){ if(mode==='path') pathSteps=draft; else conditions=draft; describeQuery(); invalidate(); dialog.close(1); };
+            display(); dialog.show();
+        }
+        pathButton.onClick=function(){editCriteria('path');}; conditionsButton.onClick=function(){editCriteria('conditions');};
+        // Template transforms: only catalog-whitelisted targets can be chosen.
+        var transformTab=tabs.add('tab',undefined,t('Templates','Шаблоны')); transformTab.orientation='column'; transformTab.alignChildren='fill';
+        var tr=group(transformTab); label(tr,t('Source','Исходный шаблон')); var sourceTemplate=templateControl(tr,false);
+        label(tr,t('Convert to','Преобразовать в')); var targetTransform=tr.add('dropdownlist'); targetTransform.preferredSize.width=290;
+        var degreeRow=group(transformTab); label(degreeRow,t('Root degree for indexed root','Степень для корня со степенью')); var degree=edit(degreeRow,'3',12);
+        var transformInfo=transformTab.add('edittext',undefined,'',{multiline:true,readonly:true,scrolling:true}); transformInfo.preferredSize=[925,90];
+        transforms=resultPanel(transformTab);
+        var transformMeaning=label(transformTab,''); transformMeaning.characters=115;
+        function selectedTransform() { return targetTransform.fcTransforms[chosen(targetTransform)] || null; }
+        function updateTransformInfo() {
+            var item=selectedTransform(), mapping=[], n;
+            degree.enabled=!!item && item.id==='root.indexed';
+            if(!item) { transformInfo.text=t('No registered compatible transformation for this source.','Для этого шаблона нет зарегистрированного совместимого преобразования.'); transformMeaning.text=''; return; }
+            if(item.mapping instanceof Array) for(n=0;n<item.mapping.length;n++) mapping.push(printable(item.mapping[n]));
+            transformInfo.text=item.label+'\n'+t('Slot mapping: ','Соответствие слотов: ')+(mapping.length ? mapping.join('\n'):mappingText(item.id))+'\n'+printable(item.precondition || item.condition || '')+(item.id==='fraction.small' ? '\n'+t('Existing explicit content sizes are preserved.','Явные размеры содержимого сохраняются.'):'');
+            transformMeaning.text=item.meaningChange ? t('Changes mathematical meaning. The plan will show this explicitly.','Меняет математический смысл. Это будет явно показано в плане.'):t('Content is preserved under the registered rule.','Содержимое сохраняется по зарегистрированному правилу.');
+        }
+        function mappingText(id) {
+            if(id==='fraction.small') return t('Numerator → numerator; denominator → denominator. Existing explicit content sizes are preserved.','Числитель → числитель; знаменатель → знаменатель. Явные размеры содержимого сохраняются.');
+            if(id.indexOf('fraction.')===0) return t('Numerator → numerator; denominator → denominator.','Числитель → числитель; знаменатель → знаменатель.');
+            if(id.indexOf('root.')===0) return t('Radicand preserved; degree checked explicitly.','Подкоренное выражение сохраняется; степень проверяется отдельно.');
+            if(id.indexOf('operator.')===0) return t('Body → body; lower → lower; upper → upper.','Основной слот → основной; нижний предел → нижний; верхний → верхний.');
+            return t('Content → content; service geometry rebuilt.','Содержимое → содержимое; служебная геометрия перестраивается.');
+        }
+        var selectionTemplateSource=null;
+        function fillTransforms() {
+            if(selectionTemplateSource && selectionTemplateSource!==templateId(sourceTemplate)) { selections[2]={}; selectedCount[2]=0; }
+            selectionTemplateSource=templateId(sourceTemplate);
+            targetTransform.removeAll(); targetTransform.fcTransforms=[];
+            for(var n=0;n<catalog.transforms.length;n++) if(compatible(catalog.transforms[n],templateId(sourceTemplate))) { targetTransform.add('item',catalog.transforms[n].targetLabel); targetTransform.fcTransforms.push(catalog.transforms[n]); }
+            targetTransform.selection=targetTransform.items.length ? 0:null; targetTransform.enabled=targetTransform.items.length>0;
+            updateTransformInfo(); invalidate();
+        }
+        sourceTemplate.onChange=fillTransforms; targetTransform.onChange=updateTransformInfo; fillTransforms();
+        states=[inspector,queryUI,transforms];
+        status=label(win,''); status.characters=120;
+        navigation=group(win); previousFormula=navigation.add('button',undefined,t('Previous formula','Предыдущая формула')); nextFormula=navigation.add('button',undefined,t('Next formula','Следующая формула'));
+        previousPage=navigation.add('button',undefined,t('Previous page','Предыдущая страница')); nextPage=navigation.add('button',undefined,t('Next page','Следующая страница')); reload=navigation.add('button',undefined,t('Scan / refresh','Проверить / обновить')); nextMatch=navigation.add('button',undefined,t('Next matching formula','Следующая подходящая'));
+        var selectionRow=group(win); selectButton=selectionRow.add('button',undefined,t('Mark selected rows','Отметить выбранные строки')); unselectButton=selectionRow.add('button',undefined,t('Unmark selected rows','Снять отметки')); clearButton=selectionRow.add('button',undefined,t('Clear all marks','Убрать все отметки')); selectionLabel=label(selectionRow,'');
+        var dialogProgress=makeBatchControls(win,t('Preparing plans','Подготовка планов'));
+        var footer=dialogProgress.actions; previewButton=footer.add('button',undefined,t('Prepare / review plan...','Подготовить / проверить план…')); closeButton=footer.add('button',undefined,t('Close','Закрыть'),{name:'cancel'});
+        win.cancelElement=closeButton;
+        if (mtHostVersion >= 6 && mtHostVersion < 7 && File.fs === 'Windows') {
+            var colorNotice = label(win, t(
+                'Every applied formula is normalized to process CMYK. Black and neutral gray use K only.',
+                'Вся применяемая формула переводится в process CMYK. Чёрный и нейтральный серый — только K.'
+            ));
+            // Перечисляем непосредственных потомков окна в порядке их добавления.
+            dialogProgress.batchSiblings = [
+                scopeRow, tabs, replaceRow, replacementHelp,
+                status, navigation, selectionRow, colorNotice
+            ];
+        } else {
+            label(win,t('Every applied formula is normalized to process CMYK. Black and neutral gray use K only.','Вся применяемая формула переводится в process CMYK. Чёрный и нейтральный серый — только K.'));
+        }
+        function resetPage() { loaded=null; page=0; pageOffsets=[0]; for(var n=0;n<states.length;n++) { states[n].list.removeAll(); states[n].details.text=''; } }
+        function updateControls() {
+            if(!status) return;
+            replaceRow.visible=replaceOptions.visible=replacementHelp.visible=activeTab!==2;
+            useTemplateResults.enabled=chosen(queryKind)===1;
+            var state=states[activeTab], result=loaded ? loaded.result:null;
+            status.text=scopeIds.length ? t('Formula ','Формула ')+(formulaIndex+1)+' / '+scopeIds.length+(loaded ? '; '+loaded.snapshot.sourcePath+'; '+t('matches: ','совпадений: ')+result.total:''):t('No equations in this scope.','В этой области нет формул.');
+            previousFormula.enabled=formulaIndex>0; nextFormula.enabled=nextMatch.enabled=formulaIndex+1<scopeIds.length;
+            previousPage.enabled=!!loaded && page>0; nextPage.enabled=!!result && result.nextOffset!==null;
+            selectButton.enabled=!!loaded; unselectButton.enabled=!!loaded;
+            selectionLabel.text=t('Marked: ','Отмечено: ')+selectedCount[activeTab]; previewButton.enabled=selectedCount[activeTab]>0 && activeTab!==1 || (selectedCount[activeTab]>0 && chosen(queryKind)===0);
+        }
+        function invalidate() { if(states.length) resetPage(); updateControls(); }
+        function querySpec() {
+            return {kind:['characters','templates','slots'][chosen(queryKind)],text:bmp(queryText.text,false),template:templateId(qtemplate),slot:slotId(qslot),includeNested:!!nested.value,style:[30,31,1,2,3,32,7,9,10][chosen(qstyle)],size:[-1,10,11,12,13,14,-2,-3,-4][chosen(qsize)],path:pathSteps,conditions:conditions,emptyState:['any','empty','whitespace','inactive'][chosen(empty)],row:number(qrow.text,'row'),col:number(qcol.text,'col'),line:number(qline.text,'line')};
+        }
+        function readPage() {
+            if(!scopeIds.length) { resetPage(); updateControls(); return; }
+            var params, mode='query', offset=pageOffsets[page] || 0;
+            if(activeTab===0) { mode='inspect'; params={filter:['attention','confirmed','all'][chosen(inspectFilter)],includeService:!!includeService.value}; }
+            else if(activeTab===1) params=querySpec();
+            else params={kind:'templates',text:'',template:templateId(sourceTemplate),slot:'any',includeNested:true,style:30,size:-1,path:[],conditions:[],emptyState:'any',row:0,col:0,line:0};
+            var next=services.read(scopeIds[formulaIndex],mode,params,offset), key='$'+next.snapshot.frameId, previous=selections[activeTab][key], list=states[activeTab].list, n, row, item;
+            if(previous && previous.snapshot.fingerprint!==next.snapshot.fingerprint) throw Error(t('Source MTEF changed. Clear marks and scan again.','Исходный MTEF изменился. Уберите отметки и выполните проверку заново.'));
+            loaded=next; list.removeAll(); states[activeTab].details.text='';
+            for(n=0;n<next.result.rows.length;n++) {
+                row=next.result.rows[n]; item=list.add('item',String(row.index)); item.fcRow=row;
+                item.subItems[0].text=row.label; item.subItems[1].text=mtHex(row.mtCode !== undefined ? row.mtCode:row.code); item.subItems[2].text=row.path; item.subItems[3].text=row.reason || '';
+                if(previous && previous.refs['$'+row.ref]) { item.text='✓ '+item.text; item.selected=true; }
+            }
+            services.focus(next.snapshot); updateControls();
+        }
+        function mark(remove) {
+            if(!loaded) return;
+            var chosenRows=selectedRows(states[activeTab].list), key='$'+loaded.snapshot.frameId, store=selections[activeTab], entry=store[key], row, n, refKey, expectedKind=activeTab===2 ? 'template':'character';
+            if(!remove) {
+                if(activeTab===1 && chosen(queryKind)!==0) throw Error(t('Structural results are read-only here. Use Templates for transformations.','Структурные результаты здесь доступны для просмотра. Для преобразования используйте «Шаблоны».'));
+                for(n=0;n<chosenRows.length;n++) { row=chosenRows[n].fcRow; if(!row.editable || row.kind!==expectedKind) throw Error(t('Selection contains a service or non-editable record: ','Выбрана служебная или нередактируемая запись: ')+row.path); }
+                if(!entry) entry=store[key]={snapshot:copy(loaded.snapshot),refs:{},count:0};
+            }
+            if(!entry) return;
+            for(n=0;n<chosenRows.length;n++) {
+                row=chosenRows[n].fcRow; refKey='$'+row.ref;
+                if(remove && entry.refs[refKey]) { delete entry.refs[refKey]; entry.count--; selectedCount[activeTab]--; chosenRows[n].text=String(row.index); }
+                else if(!remove && !entry.refs[refKey]) {
+                    if(selectedCount[activeTab]>=10000) throw Error(t('Maximum 10000 selected records.','Максимум 10000 отмеченных записей.'));
+                    entry.refs[refKey]={ref:row.ref,path:row.path,label:row.label}; entry.count++; selectedCount[activeTab]++; chosenRows[n].text='✓ '+String(row.index);
+                }
+            }
+            if(!entry.count) delete store[key]; updateControls();
+        }
+        function preview() {
+            var store=selections[activeTab], entries=[], key, planned=[], errors=[], total=0, transform=selectedTransform();
+            if(activeTab===2 && !transform) throw Error(t('Choose an available transformation.','Выберите доступное преобразование.'));
+            if(activeTab!==2) bmp(replacement.text,true);
+            for(key in store) if(Object.prototype.hasOwnProperty.call(store,key)) entries.push(store[key]);
+            dialogProgress.title=t('Preparing plans','Подготовка планов');
+            var finished=runBatch(win,dialogProgress,closeButton,entries.length,function(index){
+                var entry=entries[index], refs=[], n, action, candidate;
+                for(n in entry.refs) if(Object.prototype.hasOwnProperty.call(entry.refs,n)) refs.push(entry.refs[n].ref);
+                if(!refs.length) return;
+                if(activeTab===2) {
+                    if(transform.id==='root.indexed') degreeText(degree.text);
+                    action={kind:'transformTemplates',targetRefs:refs,transform:transform.id,params:{}};
+                    if(transform.id==='root.indexed') action.params.degree=degreeText(degree.text);
+                } else action={kind:'replaceCharacters',targetRefs:refs,replacement:bmp(replacement.text,true),style:styleItems[chosen(replaceStyle)][1],color:chosen(replaceColor)===0 ? 'preserve':'black'};
+                try { candidate=services.plan(entry.snapshot,action); planned.push({snapshot:entry.snapshot,result:candidate}); total+=refs.length; }
+                catch(error) { if(services.fatal(error)) throw error; services.log(error); errors.push(entry.snapshot.sourcePath+'\n'+services.errorText(error)+'\n'+t('Selected locations: ','Отмеченные места: ')+(function(){var a=[],r;for(r in entry.refs)if(Object.prototype.hasOwnProperty.call(entry.refs,r))a.push(entry.refs[r].path);return a.join('; ');}())); }
+            });
+            if(finished) review(planned,errors,total);
+        }
+        function review(planned, errors, total) {
+            var dialog=new Window('dialog','MT-Script'), report=[], n, j, result, meaning=false;
+            dialog.orientation='column'; dialog.alignChildren='fill';
+            for(n=0;n<planned.length;n++) {
+                result=planned[n].result;
+                report.push(planned[n].snapshot.sourcePath,printable(result.summary),t('Changes:','Изменения:'));
+                for(j=0;j<result.changes.length;j++) report.push(printable(result.changes[j]));
+                if(result.changesTruncated) report.push(t('Only first 200 change details shown; all exact targets remain in the plan.','Показаны первые 200 подробностей; все точные цели остаются в плане.'));
+                report.push('');
+                if(result.summary && result.summary.meaningChange) meaning=true;
+            }
+            if(activeTab===2 && selectedTransform() && selectedTransform().meaningChange) meaning=true;
+            if(errors.length) report.push(t('Cannot apply while any selected formula is rejected:','Применение заблокировано, пока есть отклонённые выбранные формулы:'),errors.join('\n\n'));
+            if (mtHostVersion >= 6 && mtHostVersion < 7 && File.fs === 'Windows') {
+                var reportHeading = label(dialog,
+                    t('Prepared formulas: ', 'Подготовлено формул: ') + planned.length + '; ' +
+                    t('selected records: ', 'выбрано записей: ') + total + '; ' +
+                    t('rejected formulas: ', 'отклонено формул: ') + errors.length
+                );
+            } else {
+                label(dialog,t('Prepared formulas: ','Подготовлено формул: ')+planned.length+'; '+t('selected records: ','выбрано записей: ')+total+'; '+t('rejected formulas: ','отклонено формул: ')+errors.length);
+            }
+            var details=dialog.add('edittext',undefined,report.join('\n'),{multiline:true,readonly:true,scrolling:true}); details.preferredSize=[930,450];
+            var confirmation=dialog.add('checkbox',undefined,t('I accept the explicit change in mathematical meaning.','Подтверждаю явно указанное изменение математического смысла.')); confirmation.visible=meaning;
+            var applyProgress=makeBatchControls(dialog,t('Applying plans','Применение планов'));
+            if (mtHostVersion >= 6 && mtHostVersion < 7 && File.fs === 'Windows') {
+                applyProgress.batchSiblings = [reportHeading, details, confirmation];
+            }
+            var buttons=applyProgress.actions, apply=buttons.add('button',undefined,t('Apply and run Convert','Применить и запустить Convert')), cancel=buttons.add('button',undefined,t('Back','Назад'),{name:'cancel'});
+            dialog.cancelElement=cancel;
+            function allow(){apply.enabled=planned.length>0 && !errors.length && (!meaning || confirmation.value);}
+            confirmation.onClick=allow; allow();
+            apply.onClick=function(){
+                if(!apply.enabled || applyProgress.running) return;
+                var applied=0, changed=0, error=null, finished;
+                try {
+                    finished=runBatch(dialog,applyProgress,cancel,planned.length,function(index){
+                        var answer=services.apply(planned[index].snapshot,planned[index].result);
+                        applied++; if(answer.changed) changed++;
+                    });
+                } catch(e) { error=e; services.log(e); services.fatal(e); }
+                if(!error && !finished && !applied) return;
+                // An accepted or uncertain Apply ends this session. Never edit an
+                // already queued source again, and never retry an accepted write.
+                outcome.applied=true; outcome.stop=!!error; dialog.close(1); win.close(1);
+                if(error) services.alert(t('Apply stopped. Completed formulas: ','Применение остановлено. Завершено формул: ')+applied+'\n'+services.errorText(error),'MT-Script',true);
+                else if(!finished) services.alert(t('Apply cancelled. Completed formulas: ','Применение отменено. Завершено формул: ')+applied+'\n'+t('Queued for Convert: ','Подготовлено к Convert: ')+changed,'MT-Script');
+                else if(!changed) services.alert(t('The validated plans did not change MTEF. Convert is not required.','Проверенные планы не изменили MTEF. Convert не требуется.'),'MT-Script');
+            };
+            dialog.show();
+        }
+        scopeList.onChange=function(){
+            // A newly chosen scope has no hidden selections from a prior scope.
+            selections=[{},{},{}]; selectedCount=[0,0,0];
+            scopeIds=services.scope(['current','selected','remaining'][chosen(scopeList)]); formulaIndex=0; resetPage(); updateControls();
+        };
+        useTemplateResults.onClick=function(){run(function(){
+            if(!loaded || chosen(queryKind)!==1) return;
+            var chosenRows=selectedRows(queryUI.list), sourceRows=[], template='', n, row, sourceIndex=-1;
+            if(!chosenRows.length) throw Error(t('Select template rows first.','Сначала выберите строки шаблонов.'));
+            for(n=0;n<chosenRows.length;n++) {
+                row=chosenRows[n].fcRow;
+                if(row.kind!=='template' || !row.editable || (template && template!==row.templateId)) throw Error(t('Choose editable templates of one source type.','Выберите редактируемые шаблоны одного исходного типа.'));
+                template=row.templateId; sourceRows.push(row);
+            }
+            for(n=0;n<sourceTemplate.fcEntries.length;n++) if(sourceTemplate.fcEntries[n].id===template) sourceIndex=n;
+            if(sourceIndex<0) throw Error(t('No registered source schema.','Нет зарегистрированной схемы исходного шаблона.'));
+            var sourceSnapshot=copy(loaded.snapshot);
+            sourceTemplate.selection=sourceIndex; fillTransforms();
+            if(!targetTransform.fcTransforms.length) throw Error(t('No registered transformation for the selected type.','Для выбранного типа нет зарегистрированных преобразований.'));
+            var key='$'+sourceSnapshot.frameId, entry=selections[2][key];
+            if(!entry) entry=selections[2][key]={snapshot:sourceSnapshot,refs:{},count:0};
+            for(n=0;n<sourceRows.length;n++) { row=sourceRows[n]; if(!entry.refs['$'+row.ref]) { if(selectedCount[2]>=10000) throw Error(t('Maximum 10000 selected records.','Максимум 10000 отмеченных записей.')); entry.refs['$'+row.ref]={ref:row.ref,path:row.path,label:row.label}; entry.count++; selectedCount[2]++; } }
+            tabs.selection=2; activeTab=2; resetPage(); updateControls();
+        });};
+        tabs.onChange=function(){ activeTab=tabs.selection ? tabs.selection.index:0; resetPage(); updateControls(); };
+        function parameterChange(control) { control.onChange=function(){invalidate();}; }
+        parameterChange(inspectFilter); includeService.onClick=function(){invalidate();};
+        parameterChange(queryKind); parameterChange(queryText); parameterChange(qslot); nested.onClick=function(){invalidate();}; parameterChange(empty); parameterChange(qstyle); parameterChange(qsize); parameterChange(qrow); parameterChange(qcol); parameterChange(qline);
+        previousFormula.onClick=function(){run(function(){formulaIndex--;resetPage();readPage();});};
+        nextFormula.onClick=function(){run(function(){formulaIndex++;resetPage();readPage();});};
+        previousPage.onClick=function(){run(function(){page--;readPage();});};
+        nextPage.onClick=function(){run(function(){pageOffsets[page+1]=loaded.result.nextOffset;page++;readPage();});};
+        nextMatch.onClick=function(){run(function(){
+            var limit=Math.min(50,scopeIds.length-formulaIndex-1);
+            if(limit<=0) return;
+            dialogProgress.title=t('Finding the next matching formula','Поиск следующей подходящей формулы');
+            var finished=runBatch(win,dialogProgress,closeButton,limit,function(){
+                formulaIndex++;
+                resetPage();
+                readPage();
+                return loaded.result.total===0;
+            });
+            if(!finished) { status.text=t('Search cancelled.','Поиск отменён.'); return; }
+            if(loaded && loaded.result.total>0) return;
+            status.text = formulaIndex+1<scopeIds.length ?
+                t('Checked 50 formulas. Continue with Next matching formula.','Проверено 50 формул. Для продолжения нажмите «Следующая подходящая».') :
+                t('No more matching formulas in this scope.','Подходящих формул в этой области больше нет.');
+        },true);};
+        reload.onClick=function(){run(function(){page=0;pageOffsets=[0];readPage();});};
+        selectButton.onClick=function(){run(function(){mark(false);});}; unselectButton.onClick=function(){run(function(){mark(true);});};
+        clearButton.onClick=function(){selections[activeTab]={};selectedCount[activeTab]=0;updateControls();if(loaded)run(readPage);};
+        previewButton.onClick=function(){run(preview,true);}; closeButton.onClick=function(){win.close(0);};
+        tabs.selection=0; scopeIds=services.scope('remaining'); updateControls();
+        win.show(); selections=null; loaded=null; states=null;
+        return outcome;
+    }
+    return {show:show, compatible:compatible, validateBMP:bmp, parseCoordinate:number, validateDegree:degreeText};
+}());

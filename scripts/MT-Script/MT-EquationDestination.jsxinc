@@ -1,0 +1,168 @@
+﻿// Shared destination dialog and numbering for MT-NewEq and MT-Latex2MathType (ExtendScript / ES3).
+var MTEquationDestination = (function () {
+    function trim(s) {
+        return s === undefined || s === null ? '' : String(s).replace(/^\s+|\s+$/g, '');
+    }
+
+    function normalize(number) {
+        return String(number).replace(/^0+(?=\d)/, '');
+    }
+
+    function greater(a, b) {
+        a = normalize(a);
+        b = normalize(b);
+        return a.length > b.length || (a.length === b.length && a > b);
+    }
+
+    function increment(number) {
+        var digits = normalize(number).split(''), i = digits.length - 1;
+        while (i >= 0 && digits[i] === '9') digits[i--] = '0';
+        if (i < 0) digits.unshift('1');
+        else digits[i] = String(Number(digits[i]) + 1);
+        return digits.join('');
+    }
+
+    function equationName(entry) {
+        var name = entry.name;
+        try { name = File.decode(name); } catch (ignored) {}
+        return /^Eqn(\d+)\.(eps|wmf|gif)$/i.exec(name);
+    }
+
+    function validFirst(first) {
+        return /^\d{1,100}$/.test(first) && normalize(first) !== '0';
+    }
+
+    function isSeparator(character) {
+        return character === '/' || character === '\\';
+    }
+
+    function isAbsolutePath(value) {
+        var first = value.charAt(0);
+        return first === '/' || value.substr(0, 2) === '\\\\' ||
+            (/^[A-Za-z]:/.test(value) && isSeparator(value.charAt(2))) ||
+            (first === '~' && (value.length === 1 || isSeparator(value.charAt(1))));
+    }
+
+    function invalidPath(value) {
+        var forbidden = File.fs === 'Windows' ? '<>"|?*' : '', i;
+        for (i = 0; i < value.length; i++) {
+            if (value.charCodeAt(i) < 32 || forbidden.indexOf(value.charAt(i)) !== -1) return true;
+        }
+        return false;
+    }
+
+    function resolvedFolder(value, publicationFolder, nativePath) {
+        value = trim(value);
+        if (!value) return new Folder(publicationFolder.fullName + '/Equations');
+        if (nativePath) value = value.replace(/%/g, '%25');
+        if (isAbsolutePath(value)) return new Folder(value);
+        return new Folder(publicationFolder.fullName + '/' + value);
+    }
+
+    // MT-Dialog stores the Windows path from File.fsName. Leave INI values in URI form intact.
+    function preferencesFile(value) {
+        if (File.fs === 'Windows' && (/^[A-Za-z]:/.test(value) || value.substr(0, 2) === '\\\\'))
+            value = value.replace(/%/g, '%25');
+        return new File(value);
+    }
+
+    function show(publicationFolder, defaults, tr, scope) {
+        var maskValue = trim(defaults.mask), firstValue = trim(defaults.first);
+        var w = new Window('dialog', 'MT-Script');
+        w.orientation = 'column';
+        w.alignChildren = 'fill';
+        w.add('statictext', undefined, tr('Destination folder', 'Папка назначения'));
+        var row = w.add('group'),
+            folderField = row.add('edittext', undefined, resolvedFolder(defaults.folder, publicationFolder).fsName),
+            browse = row.add('button', undefined, '…');
+        folderField.preferredSize.width = 540;
+        browse.onClick = function () {
+            var entered = trim(folderField.text);
+            var seed = invalidPath(entered) ? publicationFolder : resolvedFolder(entered, publicationFolder, true);
+            if (!seed.exists) seed = publicationFolder;
+            var selected = seed.selectDlg(tr('Choose a destination folder', 'Выберите папку назначения'));
+            if (selected) folderField.text = selected.fsName;
+        };
+        w.add('statictext', undefined, tr('Number mask (at least four # characters)',
+            'Маска номера (не менее четырёх знаков #)'));
+        var mask = w.add('edittext', undefined, /^#{4,100}$/.test(maskValue) ? maskValue : '####');
+        w.add('statictext', undefined, tr('First number (existing numbers will not be reused)',
+            'Первый номер (существующие номера не используются)'));
+        var start = w.add('edittext', undefined, validFirst(firstValue) ? normalize(firstValue) : '1');
+        w.add('statictext', undefined, tr('Final equation format', 'Конечный формат формул'));
+        var format = w.add('dropdownlist', undefined, ['EPS', 'WMF', 'GIF']), scopeField;
+        format.selection = defaults.format === '.wmf' ? 1 : defaults.format === '.gif' ? 2 : 0;
+        if (scope) {
+            scopeField = w.add('dropdownlist', undefined, [tr('Entire document', 'Вся публикация'),
+                tr('Current selection', 'Текущее выделение')]);
+            scopeField.selection = scope.selection ? 1 : 0;
+        }
+        var buttons = w.add('group'), ok = buttons.add('button', undefined, 'OK', {name: 'ok'}), choice = null;
+        buttons.add('button', undefined, tr('Cancel', 'Отмена'), {name: 'cancel'});
+        ok.onClick = function () {
+            var m = trim(mask.text), first = trim(start.text), selection = !!scopeField && scopeField.selection.index === 1,
+                entered = trim(folderField.text);
+            if (!/^#{4,100}$/.test(m)) {
+                alert(tr('Use 4 to 100 # characters.', 'Введите от 4 до 100 знаков #.'), 'MT-Script', true);
+                return;
+            }
+            if (!validFirst(first)) {
+                alert(tr('Enter a positive integer (up to 100 digits).',
+                    'Введите целое положительное число (до 100 цифр).'), 'MT-Script', true);
+                return;
+            }
+            if (selection && !scope.available) {
+                alert(tr('Select text or objects first.', 'Сначала выделите текст или объекты.'), 'MT-Script', true);
+                return;
+            }
+            if (invalidPath(entered)) {
+                alert(tr('Enter a valid folder path.', 'Введите допустимый путь к папке.'), 'MT-Script', true);
+                return;
+            }
+            choice = {folder: resolvedFolder(entered, publicationFolder, true), mask: m, width: m.length,
+                first: normalize(first), format: '.' + format.selection.text.toLowerCase(), selection: selection};
+            w.close(1);
+        };
+        return w.show() === 1 ? choice : null;
+    }
+
+    function prepare(choice, linkedMaximum, tr) {
+        var folder = choice.folder;
+        if (!folder.exists && !folder.create() && !folder.exists)
+            throw Error(tr('Could not create the equation folder: ', 'Не удалось создать папку формул: ') + folder.fsName);
+        var state = {folder: folder, format: choice.format, width: choice.width, first: choice.first, max: linkedMaximum || '0'};
+        refresh(state, tr);
+        return state;
+    }
+
+    function refresh(state, tr) {
+        var files = state.folder.getFiles(), i, m;
+        if (!files) throw Error(tr('The chosen folder is unavailable: ', 'Выбранная папка недоступна: ') + state.folder.fsName);
+        for (i = 0; i < files.length; i++) {
+            if (files[i] instanceof File && (m = equationName(files[i])) && greater(m[1], state.max))
+                state.max = normalize(m[1]);
+        }
+    }
+
+    function nextNumber(state) {
+        var next = increment(state.max);
+        return state.first && greater(state.first, next) ? state.first : next;
+    }
+
+    function allocate(state, ext) {
+        var number = nextNumber(state), filename, file;
+        while (true) {
+            filename = number;
+            while (filename.length < state.width) filename = '0' + filename;
+            file = new File(state.folder.fullName + '/Eqn' + filename + '.' + ext);
+            if (!file.exists && !file.alias && !new Folder(file.fullName).exists) break;
+            number = increment(number);
+        }
+        state.max = number;
+        return file;
+    }
+
+    return {show: show, prepare: prepare, refresh: refresh, nextNumber: nextNumber, allocate: allocate,
+        preferencesFile: preferencesFile,
+        greater: greater, normalize: normalize};
+})();

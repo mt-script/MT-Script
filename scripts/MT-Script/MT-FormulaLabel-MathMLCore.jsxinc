@@ -1,0 +1,735 @@
+﻿/* MathML container reader. ES3; no InDesign objects or external libraries. */
+function MTMathMLLabelCore() {
+    var XMLNS = 'http://www.w3.org/1998/Math/MathML';
+    var MAX_XML = 8 * 1024 * 1024; // UTF-16 code units after decoding.
+    var XML_SIZE_ERROR = 'MathML превышает 8 Ми кодовых единиц UTF-16.';
+    // The scanner sees raw bytes before decoding. Non-ASCII name units are
+    // kept intact here and checked by the structural XML validator.
+    var tagNames = ('math semantics annotation annotation-xml mrow mi mn mo mtext ms mspace ' +
+        'msup msub msubsup munder mover munderover mmultiscripts mprescripts none ' +
+        'mfrac msqrt mroot mstyle merror mpadded mphantom mfenced menclose ' +
+        'mtable mtr mlabeledtr mtd maligngroup malignmark maction ' +
+        'mstack mlongdiv msgroup msrow mscarries mscarry msline ' +
+        'apply ci cn csymbol bvar condition degree domainofapplication interval list matrix ' +
+        'matrixrow set vector piecewise piece otherwise lambda bind share').split(' ');
+    var attributeNames = ('display xmlns id class style href mathvariant mathsize mathcolor mathbackground ' +
+        'displaystyle scriptlevel scriptsizemultiplier scriptminsize infixlinebreakstyle ' +
+        'form fence separator lspace rspace stretchy symmetric maxsize minsize largeop movablelimits ' +
+        'accent accentunder linebreak lineleading linebreakstyle linebreakmultchar indentalign ' +
+        'indentshift indenttarget indentalignfirst indentshiftfirst indentalignlast indentshiftlast ' +
+        'width height depth linebreak bevelled linethickness numalign denomalign ' +
+        'subscriptshift superscriptshift open close separators notation voffset ' +
+        'align rowalign columnalign groupalign alignmentscope columnwidth rowspacing columnspacing ' +
+        'rowlines columnlines frame framespacing equalrows equalcolumns side minlabelspacing ' +
+        'rowspan columnspan edge actiontype selection encoding definitionURL cd name ' +
+        'type base order closure lquote rquote position shift charalign stackalign ' +
+        'longdivstyle location crossout length leftoverhang rightoverhang decimalpoint').split(' ');
+    var tags = {}, attrs = {}, repairTagPatterns = null, i;
+    for (i = 0; i < tagNames.length; i++) tags['$' + tagNames[i]] = true;
+    for (i = 0; i < attributeNames.length; i++) attrs['$' + attributeNames[i]] = true;
+    tagNames.sort(function (a, b) { return b.length - a.length; });
+
+    function fail(message) { throw Error(message); }
+    function bounds(data, at, size, what) {
+        if (at < 0 || size < 0 || at + size > data.length)
+            fail('Повреждён или обрезан ' + what + '.');
+    }
+    function u16(data, at) {
+        bounds(data, at, 2, 'двоичный заголовок');
+        return data.charCodeAt(at) + data.charCodeAt(at + 1) * 256;
+    }
+    function u32(data, at) {
+        bounds(data, at, 4, 'двоичный заголовок');
+        return data.charCodeAt(at) + data.charCodeAt(at + 1) * 256 +
+            data.charCodeAt(at + 2) * 65536 + data.charCodeAt(at + 3) * 16777216;
+    }
+    function isSpace(ch) { return ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n'; }
+    function localName(name) { return name.substring(name.lastIndexOf(':') + 1); }
+    function xmlChar(cp) {
+        return cp === 9 || cp === 10 || cp === 13 || (cp >= 32 && cp <= 0xD7FF) ||
+            (cp >= 0xE000 && cp <= 0xFFFD) || (cp >= 0x10000 && cp <= 0x10FFFF);
+    }
+    function checkCharacters(text) {
+        for (var p = 0; p < text.length; p++) {
+            var cp = text.charCodeAt(p);
+            if (cp >= 0xD800 && cp <= 0xDBFF) {
+                var low = text.charCodeAt(++p);
+                if (!(low >= 0xDC00 && low <= 0xDFFF)) fail('Непарный суррогат Unicode в MathML.');
+                cp = 0x10000 + (cp - 0xD800) * 1024 + low - 0xDC00;
+            }
+            if (!xmlChar(cp)) fail('Недопустимый символ XML в MathML (позиция ' + p + ').');
+        }
+    }
+    function checkEntities(text) {
+        var from = 0, at, end, name, cp;
+        while ((at = text.indexOf('&', from)) >= 0) {
+            end = text.indexOf(';', at + 1);
+            if (end < 0) fail('Незавершённая XML-сущность в MathML.');
+            name = text.substring(at + 1, end);
+            if (/^#x[0-9A-Fa-f]+$/.test(name)) cp = parseInt(name.substring(2), 16);
+            else if (/^#[0-9]+$/.test(name)) cp = parseInt(name.substring(1), 10);
+            else {
+                if (!/^[A-Za-z_][A-Za-z0-9_.:-]*$/.test(name)) fail('Некорректная XML-сущность: &' + name + ';');
+                cp = 32;
+            }
+            if (!xmlChar(cp)) fail('Недопустимый код символа в XML-сущности: &' + name + ';');
+            from = end + 1;
+        }
+    }
+    function strictUTF8(bytes) {
+        if (!/[^\x00-\x7F]/.test(bytes)) return bytes;
+        var out = [], p = 0, a, b, cp, count, minimum, j;
+        while (p < bytes.length) {
+            a = bytes.charCodeAt(p++);
+            if (a < 128) { out.push(String.fromCharCode(a)); continue; }
+            if (a >= 0xC2 && a <= 0xDF) { cp = a & 31; count = 1; minimum = 0x80; }
+            else if (a >= 0xE0 && a <= 0xEF) { cp = a & 15; count = 2; minimum = 0x800; }
+            else if (a >= 0xF0 && a <= 0xF4) { cp = a & 7; count = 3; minimum = 0x10000; }
+            else fail('Некорректная UTF-8 кодировка MathML.');
+            if (p + count > bytes.length) fail('Оборвана UTF-8 последовательность в MathML.');
+            for (j = 0; j < count; j++) {
+                b = bytes.charCodeAt(p++);
+                if (b < 0x80 || b > 0xBF) fail('Некорректная UTF-8 последовательность в MathML.');
+                cp = cp * 64 + (b & 63);
+            }
+            if (cp < minimum || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF))
+                fail('Некорректный код Unicode в MathML.');
+            if (cp <= 0xFFFF) out.push(String.fromCharCode(cp));
+            else { cp -= 0x10000; out.push(String.fromCharCode(0xD800 + Math.floor(cp / 1024), 0xDC00 + cp % 1024)); }
+        }
+        return out.join('');
+    }
+    function utf16View(bytes, endian, offset) {
+        var out = [], a, b;
+        for (var p = offset; p + 1 < bytes.length; p += 2) {
+            a = bytes.charCodeAt(p); b = bytes.charCodeAt(p + 1);
+            out.push(String.fromCharCode(endian === 'le' ? a + b * 256 : a * 256 + b));
+        }
+        return out.join('');
+    }
+    function legacyDecode(bytes, encoding) {
+        var cp1251 = '\u0402\u0403\u201A\u0453\u201E\u2026\u2020\u2021\u20AC\u2030\u0409\u2039\u040A\u040C\u040B\u040F' +
+            '\u0452\u2018\u2019\u201C\u201D\u2022\u2013\u2014\uFFFD\u2122\u0459\u203A\u045A\u045C\u045B\u045F' +
+            '\u00A0\u040E\u045E\u0408\u00A4\u0490\u00A6\u00A7\u0401\u00A9\u0404\u00AB\u00AC\u00AD\u00AE\u0407' +
+            '\u00B0\u00B1\u0406\u0456\u0491\u00B5\u00B6\u00B7\u0451\u2116\u0454\u00BB\u0458\u0405\u0455\u0457';
+        var cp1252 = '\u20AC\uFFFD\u201A\u0192\u201E\u2026\u2020\u2021\u02C6\u2030\u0160\u2039\u0152\uFFFD\u017D\uFFFD' +
+            '\uFFFD\u2018\u2019\u201C\u201D\u2022\u2013\u2014\u02DC\u2122\u0161\u203A\u0153\uFFFD\u017E\u0178';
+        var out = [], cp, ch;
+        for (var p = 0; p < bytes.length; p++) {
+            cp = bytes.charCodeAt(p);
+            if (cp < 128 || (encoding === 'windows-1252' && cp >= 160)) ch = String.fromCharCode(cp);
+            else if (encoding === 'windows-1251') ch = cp >= 192 ? String.fromCharCode(cp + 848) : cp1251.charAt(cp - 128);
+            else ch = cp1252.charAt(cp - 128);
+            if (ch === '\uFFFD') fail('Неопределённый байт кодировки ' + encoding + '.');
+            out.push(ch);
+        }
+        return out.join('');
+    }
+    function decodeRoot(root, mode, declared, bom) {
+        if (bom && bom !== mode) fail('BOM не совпадает с кодировкой MathML.');
+        var enc = String(declared || '').toLowerCase().replace(/_/g, '-');
+        var result;
+        if (bom === 'bytes' && enc && enc !== 'utf-8' && enc !== 'utf8')
+            fail('BOM UTF-8 противоречит объявленной кодировке MathML.');
+        if (mode !== 'bytes') {
+            if (enc && enc !== 'utf-16' && enc !== 'utf16' && enc !== 'utf-16' + mode && enc !== 'utf16' + mode)
+                fail('Объявленная кодировка MathML не совпадает с UTF-16' + mode.toUpperCase() + '.');
+            result = root;
+        } else if (/^(?:windows-?1251|cp1251)$/.test(enc)) result = legacyDecode(root, 'windows-1251');
+        else if (/^(?:windows-?1252|cp1252)$/.test(enc)) result = legacyDecode(root, 'windows-1252');
+        else {
+            if (enc && enc !== 'utf-8' && enc !== 'utf8' && enc !== 'ascii' && enc !== 'us-ascii')
+                fail('Неподдерживаемая или противоречивая кодировка MathML: ' + enc + '.');
+            if (enc === 'ascii' || enc === 'us-ascii') {
+                if (/[^\x00-\x7F]/.test(root)) fail('Не-ASCII символ в MathML с кодировкой ASCII.');
+                result = root;
+            } else result = strictUTF8(root);
+        }
+        if (result.length > MAX_XML) fail(XML_SIZE_ERROR);
+        checkCharacters(result);
+        return result;
+    }
+
+    function epsPayloadOpen(pieces, text) {
+        if (!pieces.length) return false;
+        var pos = 0, at, t, markup, depth = 0;
+        var lineEnds = [], length = 0, line = 0, n;
+        for (n = 0; n < pieces.length; n++) { length += pieces[n].length; lineEnds.push(length); }
+        while ((at = text.indexOf('<', pos)) >= 0) {
+            while (line < lineEnds.length && at >= lineEnds[line]) line++;
+            // Outside XML, a physical %% DSC line is EPS metadata. Its
+            // apparent XML fragments must not change the next payload boundary.
+            if (depth === 0 && line < pieces.length && pieces[line].charAt(0) === '%') {
+                pos = lineEnds[line]; continue;
+            }
+            var tail = text.substring(at);
+            var possibleRoot = /^<(?:[A-Za-z_\u0080-\uFFFF][A-Za-z0-9_.\u0080-\uFFFF-]*:)?math(?:[ \t\r\n\x2F>A-Za-z_\u0080-\uFFFF]|$)/.test(tail);
+            var xmlToken = depth > 0 || possibleRoot || /^<!--[ \t\r\n]*MathType@Translator@/.test(tail) ||
+                /^[ \t\r\n]*$/.test(text.substring(pos, at));
+            try { t = token(text, at); }
+            catch (ignoredIncompleteToken) {
+                if (xmlToken) return true;
+                pos = at + 1; continue;
+            }
+            if (t.kind === 'tag') {
+                markup = text.substring(at, t.end);
+                if (depth === 0 && possibleRoot &&
+                        /^<(?:[A-Za-z_\u0080-\uFFFF][A-Za-z0-9_.\u0080-\uFFFF-]*:)?math(?:[ \t\r\n\x2F>])/.test(repairTag(markup))) {
+                    if (!/\/>$/.test(markup)) depth = 1;
+                } else if (depth > 0) {
+                    if (markup.substr(0, 2) === '</') depth--;
+                    else if (!/\/>$/.test(markup)) depth++;
+                }
+            }
+            pos = t.end;
+        }
+        return depth > 0;
+    }
+
+    /* A physical EPS newline may split ANY byte sequence, including UTF-8.
+       Strip exactly ONE transport '%' per line; NEVER trim or join with ' '. */
+    function epsBlocks(bytes) {
+        var ps = bytes;
+        if (bytes.substr(0, 4) === '\xC5\xD0\xD3\xC6') {
+            bounds(bytes, 0, 30, 'заголовок EPS с preview');
+            var start = u32(bytes, 4), length = u32(bytes, 8);
+            if (start < 30 || !length) fail('Некорректные границы PostScript-части EPS.');
+            bounds(bytes, start, length, 'PostScript-раздел EPS');
+            ps = bytes.substr(start, length);
+        }
+        if (ps.substr(0, 3) === '\xEF\xBB\xBF') ps = ps.substring(3);
+        if (ps.substr(0, 4) !== '%!PS') fail('Файл не содержит корректный заголовок EPS/PostScript.');
+
+        var blocks = [], pieces = [], marked = false;
+        var stringDepth = 0, encoded = '', embeddedDepth = 0, scopes = [], dataLines = 0;
+        var newline = /\r\n|\r|\n/g, next = 0, eol, line, data;
+        function flush(joined) {
+            if (pieces.length) {
+                if (joined === undefined) joined = pieces.join('');
+                var translator = joined.indexOf('MathType@Translator@') >= 0;
+                if (marked || translator || joined.indexOf('<math') >= 0 || /<[A-Za-z_\u0080-\uFFFF][A-Za-z0-9_.\u0080-\uFFFF-]*:math/.test(joined))
+                    blocks.push({bytes: joined, packed: marked || translator, tagged: marked});
+                pieces = [];
+            }
+            marked = false;
+        }
+
+        function scanPostScript(text) {
+            for (var p = 0; p < text.length; p++) {
+                var ch = text.charAt(p);
+                if (stringDepth) {
+                    if (ch === '\\') p++;
+                    else if (ch === '(') stringDepth++;
+                    else if (ch === ')') stringDepth--;
+                } else if (encoded === 'hex') {
+                    if (ch === '>') encoded = '';
+                } else if (encoded === 'a85') {
+                    if (text.substr(p, 2) === '~>') { encoded = ''; p++; }
+                } else if (ch === '%') break;
+                else if (ch === '(') stringDepth = 1;
+                else if (ch === '<') {
+                    var pair = text.substr(p, 2);
+                    if (pair === '<<') p++;
+                    else if (pair === '<~') { encoded = 'a85'; p++; }
+                    else encoded = 'hex';
+                }
+            }
+        }
+
+        while (next < ps.length) {
+            var first = next;
+            newline.lastIndex = first;
+            eol = newline.exec(ps);
+            line = ps.substring(first, eol ? eol.index : ps.length);
+            next = eol ? newline.lastIndex : ps.length;
+            if (first === 0) continue;
+            if (dataLines) { dataLines--; continue; }
+            if (stringDepth || encoded || line.charAt(0) !== '%') {
+                flush();
+                scanPostScript(line);
+                continue;
+            }
+            var mathML = /^%[ \t]*MathType!MathML!/.test(line);
+            var hasMTEFHeader = /^%(?:[ \t]*MathType(.)MTEF\1\d+\1\d+\1..[ \t]*|MTEF[ \t]+\d+.[ \t]*)$/.test(line);
+            var boundary = /^%[ \t]*MathType!(?:Translator|End)!/.test(line);
+            if (line.charAt(1) === '%' || mathML || hasMTEFHeader || boundary) {
+                // Unmarked XML-looking comments must not consume a real DSC boundary.
+                // Marked MathML may contain the same bytes on a wrapped transport line.
+                var dsc = /^%%(?:Begin(Document|File|Resource):[ \t]*(.*)$|End(Document|File|Resource)(?:[ \t]|$))/.exec(line);
+                var joined = pieces.length ? pieces.join('') : '';
+                var legacyTranslator = dsc && !marked &&
+                    /^(?:\xEF\xBB\xBF)?[ \t]*(?:<\?xml[^?]*\?>[ \t]*)?<!--[ \t]*MathType@Translator@/.test(joined);
+                // A new MathType block takes precedence over an unfinished
+                // XML-looking comment outside an already marked block.
+                if ((!mathML || marked) && (!dsc || marked || legacyTranslator) && epsPayloadOpen(pieces, joined)) {
+                    if (!embeddedDepth) pieces.push(line.substring(1));
+                    continue;
+                }
+                flush(joined);
+                if (dsc && dsc[1]) {
+                    // Count file resources and included documents, but also
+                    // pair non-file resources so their ends cannot close a file.
+                    var embedded = dsc[1] !== 'Resource' || /^file(?:[ \t]|$)/.test(dsc[2]);
+                    scopes.push({type: dsc[1], embedded: embedded});
+                    if (embedded) embeddedDepth++;
+                } else if (dsc) {
+                    var scope = scopes[scopes.length - 1];
+                    if (scope && scope.type === dsc[3]) {
+                        scopes.pop();
+                        if (scope.embedded) embeddedDepth--;
+                    }
+                } else if ((data = /^%%Begin(Binary|Data):[ \t]*(\d+)(?:[ \t]+(ASCII|Hex|Binary))?(?:[ \t]+(Bytes|Lines))?[ \t]*$/i.exec(line))) {
+                    var count = Number(data[2]);
+                    if (String(data[4]).toLowerCase() === 'lines') dataLines = count;
+                    else {
+                        bounds(ps, next, count, 'двоичные данные PostScript');
+                        next += count;
+                    }
+                } else if (!embeddedDepth && mathML) {
+                    marked = true;
+                    blocks.mathTypeTagged = true;
+                }
+                continue;
+            }
+            if (!embeddedDepth) pieces.push(line.substring(1));
+        }
+        flush();
+        return blocks;
+    }
+
+    function gifBlocks(bytes) {
+        if (bytes.substr(0, 6) !== 'GIF87a' && bytes.substr(0, 6) !== 'GIF89a') fail('Некорректный заголовок GIF.');
+        bounds(bytes, 0, 13, 'заголовок GIF');
+        var packed = bytes.charCodeAt(10), p = 13, blocks = [], ended = false;
+        if (packed & 128) p += 3 * Math.pow(2, (packed & 7) + 1);
+        bounds(bytes, 0, p, 'глобальная палитра GIF');
+        function subblocks(keep) {
+            var out = [], size;
+            while (true) {
+                bounds(bytes, p, 1, 'длина подблока GIF');
+                size = bytes.charCodeAt(p++);
+                if (!size) return keep ? out.join('') : '';
+                bounds(bytes, p, size, 'подблок GIF');
+                if (keep) out.push(bytes.substr(p, size));
+                p += size;
+            }
+        }
+        while (p < bytes.length) {
+            var marker = bytes.charCodeAt(p++), label, count, id, data;
+            if (marker === 0x3B) { ended = true; break; }
+            if (marker === 0x2C) {
+                bounds(bytes, p, 9, 'описатель изображения GIF');
+                packed = bytes.charCodeAt(p + 8); p += 9;
+                if (packed & 128) p += 3 * Math.pow(2, (packed & 7) + 1);
+                bounds(bytes, 0, p + 1, 'палитра/LZW GIF');
+                p++; subblocks(false);
+            } else if (marker === 0x21) {
+                bounds(bytes, p, 1, 'тип расширения GIF');
+                label = bytes.charCodeAt(p++);
+                if (label === 0xFF) {
+                    bounds(bytes, p, 1, 'заголовок расширения GIF');
+                    count = bytes.charCodeAt(p++);
+                    if (count !== 11) fail('Некорректный размер Application Extension GIF.');
+                    bounds(bytes, p, count, 'идентификатор расширения GIF');
+                    id = bytes.substr(p, count); p += count;
+                    data = subblocks(id === 'MathType003');
+                    if (id === 'MathType003') {
+                        blocks.push({bytes: data, packed: false, tagged: true});
+                        blocks.mathTypeTagged = true;
+                    }
+                } else if (label === 0xFE) blocks.push({bytes: subblocks(true), packed: false});
+                else subblocks(false);
+            } else fail('Неизвестный блок или повреждённая структура GIF.');
+        }
+        if (!ended) fail('В GIF отсутствует завершающий блок.');
+        return blocks;
+    }
+
+    function wmfBlocks(bytes) {
+        var start = bytes.substr(0, 4) === '\xD7\xCD\xC6\x9A' ? 22 : 0;
+        bounds(bytes, start, 18, 'заголовок WMF');
+        var type = u16(bytes, start), header = u16(bytes, start + 2), version = u16(bytes, start + 4);
+        if ((type !== 1 && type !== 2) || header !== 9 || (version !== 0x100 && version !== 0x300))
+            fail('Некорректный стандартный заголовок WMF.');
+        var limit = start + u32(bytes, start + 6) * 2;
+        if (limit < start + 24 || limit > bytes.length) fail('Некорректная длина WMF.');
+        var p = start + 18, chunks = [], blocks = [], ended = false, nativeSequence = null;
+        function flush() {
+            if (chunks.length) blocks.push({bytes: chunks.join(''), packed: false});
+            chunks = [];
+        }
+        function mtefVersion(value) { return value >= 2 && value <= 5; }
+        function nativeComment(payload) {
+            // The text of a split MathML comment can also begin with these
+            // names. The binary fields distinguish the native records.
+            if (payload.length >= 12 && payload.substr(0, 8) === 'MathType' &&
+                    u16(payload, 8) === 0) return true;
+            if (payload.length >= 13 && payload.substr(0, 10) === 'MathTypeUU' &&
+                    mtefVersion(payload.charCodeAt(12))) {
+                if (u16(payload, 10) === payload.length - 12 && payload.length >= 18 &&
+                        payload.charCodeAt(payload.length - 1) === 0) blocks.mathTypeNative = true;
+                return true;
+            }
+            if (payload.length < 19 || payload.substr(0, 8) !== 'AppsMFCC' ||
+                    u16(payload, 8) !== 1) return false;
+            var end = payload.indexOf('\x00', 18);
+            if (end < 0) return false;
+            var signature = payload.substring(18, end);
+            var match = /^(Design Science(?:, Inc\.)?\/MTEF)(?:\/|$)/.exec(signature);
+            var key = match ? match[1] : signature;
+            if (!match && key !== 'Design Science, Inc.') return false;
+            var total = u32(payload, 10), count = u32(payload, 14);
+            if (payload.length > 0x7FFE || count !== payload.length - end - 1 || !total || count > total) {
+                nativeSequence = null;
+                return true;
+            }
+            if (!nativeSequence) nativeSequence = {key: key, total: total, size: 0, version: 0};
+            if (nativeSequence.key !== key || nativeSequence.total !== total ||
+                    nativeSequence.size + count > total) {
+                nativeSequence = null;
+                return true;
+            }
+            if (!nativeSequence.size && count) nativeSequence.version = payload.charCodeAt(end + 1);
+            nativeSequence.size += count;
+            if (nativeSequence.size === total) {
+                if (total >= 6 && mtefVersion(nativeSequence.version) &&
+                        payload.charCodeAt(payload.length - 1) === 0) blocks.mathTypeNative = true;
+                nativeSequence = null;
+            }
+            return true;
+        }
+        while (p < limit) {
+            if (p + 6 > limit) fail('Обрезана запись WMF.');
+            var size = u32(bytes, p) * 2, fn = u16(bytes, p + 4), count;
+            if (size < 6 || p + size > limit) fail('Повреждена длина записи WMF.');
+            if (fn === 0) {
+                if (size !== 6 || p + size !== limit) fail('Некорректная завершающая запись WMF.');
+                ended = true;
+                flush();
+                break;
+            }
+            if (fn === 0x0626) {
+                if (size < 10) fail('Обрезана запись META_ESCAPE в WMF.');
+                count = u16(bytes, p + 8);
+                if (10 + count > size) fail('Повреждена длина комментария WMF.');
+                if (u16(bytes, p + 6) === 15) {
+                    var payload = bytes.substr(p + 10, count);
+                    if (nativeComment(payload)) flush();
+                    else chunks.push(payload);
+                } else flush();
+            } else flush();
+            p += size;
+        }
+        if (!ended) fail('В WMF отсутствует завершающая запись.');
+        return blocks;
+    }
+
+    function token(text, at) {
+        var end, p, ch, quote = '', subset = 0;
+        if (text.substr(at, 4) === '<!--') {
+            end = text.indexOf('-->', at + 4);
+            if (end < 0) fail('Незакрытый XML-комментарий в MathML.');
+            return {kind: 'comment', end: end + 3};
+        }
+        if (text.substr(at, 9) === '<![CDATA[') {
+            end = text.indexOf(']]>', at + 9);
+            if (end < 0) fail('Незакрытая секция CDATA в MathML.');
+            return {kind: 'cdata', end: end + 3};
+        }
+        if (text.substr(at, 2) === '<?') {
+            end = text.indexOf('?>', at + 2);
+            if (end < 0) fail('Незакрытая инструкция XML в MathML.');
+            return {kind: 'pi', end: end + 2};
+        }
+        var dtd = text.substr(at, 9) === '<!DOCTYPE';
+        for (p = at + 1; p < text.length; p++) {
+            ch = text.charAt(p);
+            // A literal '<' cannot occur even inside an XML attribute value.
+            // Reject a pseudo-tag in non-XML metadata before it swallows math.
+            if (!dtd && ch === '<') fail('Повреждён тег MathML.');
+            if (quote) { if (ch === quote) quote = ''; }
+            else if (dtd && (text.substr(p, 4) === '<!--' || text.substr(p, 2) === '<?')) p = token(text, p).end - 1;
+            else if (ch === '"' || ch === "'") quote = ch;
+            else if (dtd && ch === '[') subset++;
+            else if (dtd && ch === ']') subset--;
+            else if (ch === '>' && subset === 0) return {kind: dtd ? 'doctype' : 'tag', end: p + 1};
+        }
+        fail('Незакрытый тег MathML.');
+    }
+
+    /* Restore syntax ONLY in tagged MathType EPS blocks. Text, CDATA and
+       quoted attribute values are never compacted, split or rewritten. */
+    function repairTag(markup) {
+        if (markup.substr(0, 2) === '</' || markup.substr(0, 2) === '<!') return markup;
+        var match = /^<([A-Za-z_\u0080-\uFFFF][A-Za-z0-9_.:\u0080-\uFFFF-]*)/.exec(markup);
+        if (!match) return markup;
+        var name = match[1], pos = match[0].length, rest, n, prefix, suffix, possible = [];
+        if (markup.charAt(pos) === '=' && !tags['$' + localName(name)]) {
+            if (!repairTagPatterns) {
+                var patterns = [];
+                for (n = 0; n < tagNames.length; n++)
+                    patterns.push(new RegExp('^((?:[A-Za-z_\u0080-\uFFFF][A-Za-z0-9_.\u0080-\uFFFF-]*:)?)' + tagNames[n] + '(.+)$'));
+                repairTagPatterns = patterns;
+            }
+            for (n = 0; n < tagNames.length; n++) {
+                var split = repairTagPatterns[n].exec(name);
+                if (!split) continue;
+                suffix = split[2];
+                if (attrs['$' + suffix] || /^xmlns:[A-Za-z_\u0080-\uFFFF][A-Za-z0-9_.\u0080-\uFFFF-]*$/.test(suffix) ||
+                        /^xml:(?:space|lang|base)$/.test(suffix))
+                    possible.push([split[1] + tagNames[n], suffix]);
+            }
+            if (possible.length === 1) {
+                name = possible[0][0];
+                markup = '<' + name + ' ' + possible[0][1] + markup.substring(pos);
+                pos = name.length + 1;
+            }
+        }
+        var out = markup.substring(0, pos), space, attr, q, end;
+        while (pos < markup.length) {
+            rest = markup.substring(pos);
+            attr = /^([ \t\r\n]*)([A-Za-z_\u0080-\uFFFF][A-Za-z0-9_.:\u0080-\uFFFF-]*)[ \t\r\n]*=[ \t\r\n]*(["'])/.exec(rest);
+            if (!attr) { out += rest; break; }
+            if (!attr[1]) out += ' ';
+            end = markup.indexOf(attr[3], pos + attr[0].length);
+            if (end < 0) { out += rest; break; }
+            out += markup.substring(pos, end + 1); pos = end + 1;
+        }
+        return out;
+    }
+
+    function parseTag(markup) {
+        var close = /^<\/([A-Za-z_\u0080-\uFFFF][A-Za-z0-9_.:\u0080-\uFFFF-]*)[ \t\r\n]*>$/.exec(markup);
+        if (close) return {name: close[1], close: true, empty: false, namespaces: []};
+        var open = /^<([A-Za-z_\u0080-\uFFFF][A-Za-z0-9_.:\u0080-\uFFFF-]*)/.exec(markup);
+        if (!open) fail('Некорректный тег MathML: ' + markup.substring(0, 100));
+        var pos = open[0].length, attr, end, seen = {}, namespaces = [], rest, value;
+        while (pos < markup.length) {
+            rest = markup.substring(pos);
+            if (/^[ \t\r\n]*\/?\>$/.test(rest))
+                return {name: open[1], close: false, empty: /\/>$/.test(rest), namespaces: namespaces};
+            attr = /^[ \t\r\n]+([A-Za-z_\u0080-\uFFFF][A-Za-z0-9_.:\u0080-\uFFFF-]*)[ \t\r\n]*=[ \t\r\n]*(["'])/.exec(rest);
+            if (!attr) fail('Некорректные разделители или атрибуты тега ' + open[1] + '.');
+            if (seen['$' + attr[1]]) fail('Повторный атрибут ' + attr[1] + ' в MathML.');
+            seen['$' + attr[1]] = true;
+            end = markup.indexOf(attr[2], pos + attr[0].length);
+            if (end < 0) fail('Незакрытое значение атрибута MathML.');
+            value = markup.substring(pos + attr[0].length, end);
+            if (value.indexOf('<') >= 0) fail('Символ < внутри значения атрибута MathML.');
+            checkEntities(value);
+            if (attr[1] === 'xmlns' || attr[1].substr(0, 6) === 'xmlns:') namespaces.push([attr[1], value]);
+            pos = end + 1;
+        }
+        fail('Незавершённый открывающий тег MathML.');
+    }
+
+    function attributeValue(value) {
+        return value.replace(/&(#x[0-9A-Fa-f]+|#[0-9]+|amp|lt|gt|quot|apos);/g, function (all, name) {
+            if (name === 'amp') return '&';
+            if (name === 'lt') return '<';
+            if (name === 'gt') return '>';
+            if (name === 'quot') return '"';
+            if (name === 'apos') return "'";
+            var cp = name.charAt(1) === 'x' ? parseInt(name.substring(2), 16) : parseInt(name.substring(1), 10);
+            if (cp <= 0xFFFF) return String.fromCharCode(cp);
+            cp -= 0x10000;
+            return String.fromCharCode(0xD800 + Math.floor(cp / 1024), 0xDC00 + cp % 1024);
+        });
+    }
+    function scanRoots(text, packed, mode, bytes, offset) {
+        var pos = 0, at, t, markup, parsed, stack = [], roots = [], pieces = [], rootStart = -1;
+        // Each UTF-16 code unit uses at most three bytes in UTF-8. This
+        // conservative bound only limits scanning before decoding.
+        var scanLimit = mode === 'bytes' ? MAX_XML * 3 : MAX_XML;
+        var declared = '', repairs = 0, p, raw, encoding, bom = '', bomStart = -1;
+        function localBOM(at) {
+            var p = at, unit = mode === 'bytes' ? 1 : 2;
+            while (p > pos && isSpace(text.charAt(p - 1))) p--;
+            var byteAt = offset + p * unit;
+            if (byteAt >= 3 && bytes.substr(byteAt - 3, 3) === '\xEF\xBB\xBF')
+                return {mode: 'bytes', start: byteAt - 3};
+            if (byteAt >= 2 && bytes.substr(byteAt - 2, 2) === '\xFF\xFE')
+                return {mode: 'le', start: byteAt - 2};
+            if (byteAt >= 2 && bytes.substr(byteAt - 2, 2) === '\xFE\xFF')
+                return {mode: 'be', start: byteAt - 2};
+            return null;
+        }
+        try {
+        while ((at = text.indexOf('<', pos)) >= 0) {
+            if (rootStart < 0) {
+                var marker = localBOM(at);
+                if (marker && /^<[A-Za-z_!\/?\u0080-\uFFFF]/.test(text.substr(at, 2))) {
+                    bom = marker.mode; bomStart = marker.start; declared = '';
+                }
+            }
+            if (rootStart >= 0) {
+                raw = text.substring(pos, at); checkEntities(raw);
+                if (raw.indexOf(']]>') >= 0) fail('Последовательность ]]> вне CDATA в MathML.');
+                pieces.push(raw);
+                if (at - rootStart > scanLimit) fail(XML_SIZE_ERROR);
+            }
+            try { t = token(text, at); }
+            catch (e) {
+                if (rootStart >= 0 || /^<(?:[A-Za-z_\u0080-\uFFFF][A-Za-z0-9_.\u0080-\uFFFF-]*:)?math/.test(text.substring(at))) throw e;
+                pos = at + 1; continue;
+            }
+            markup = text.substring(at, t.end);
+            if (t.kind === 'pi' && rootStart < 0 && /^<\?xml(?:[ \t\r\n]|version=)/.test(markup)) {
+                encoding = /\bencoding[ \t\r\n]*=[ \t\r\n]*(["'])([^"']+)\1/.exec(markup);
+                declared = encoding ? encoding[2] : '';
+            }
+            if (t.kind === 'tag') {
+                var repaired = packed ? repairTag(markup) : markup;
+                if (rootStart < 0 && !/^<(?:[A-Za-z_\u0080-\uFFFF][A-Za-z0-9_.\u0080-\uFFFF-]*:)?math(?:[ \t\r\n\x2F>]|[A-Za-z_\u0080-\uFFFF])/.test(repaired)) {
+                    pos = t.end; continue;
+                }
+                parsed = parseTag(repaired);
+                if (rootStart < 0) {
+                    if (localName(parsed.name) !== 'math' || parsed.close) { pos = t.end; continue; }
+                    rootStart = at; pieces = []; repairs = 0;
+                    var nsKey = parsed.name.indexOf(':') >= 0 ? 'xmlns:' + parsed.name.split(':')[0] : 'xmlns';
+                    for (p = 0; p < parsed.namespaces.length; p++) {
+                        if (parsed.namespaces[p][0] === nsKey && attributeValue(parsed.namespaces[p][1]) !== XMLNS &&
+                                !(nsKey === 'xmlns' && parsed.namespaces[p][1] === ''))
+                            fail('Корневой math содержит другое пространство имён.');
+                    }
+                }
+                if (repaired !== markup) repairs++;
+                if (parsed.close) {
+                    if (!stack.length || stack[stack.length - 1] !== parsed.name) fail('Несогласованные открывающий и закрывающий теги MathML.');
+                    stack.pop();
+                } else if (!parsed.empty) stack.push(parsed.name);
+                pieces.push(repaired);
+                if (!stack.length) {
+                    var root = pieces.join('');
+                    if (root.length > scanLimit) fail(XML_SIZE_ERROR);
+                    roots.push({mathml: decodeRoot(root, mode, declared, bom), repairs: repairs,
+                        start: rootStart, end: t.end, bom: bom, bomStart: bomStart});
+                    rootStart = -1; pieces = []; declared = ''; bom = ''; bomStart = -1;
+                }
+            } else if (rootStart >= 0) {
+                if (t.kind === 'doctype') fail('DOCTYPE внутри корня MathML.');
+                if (t.kind === 'comment') {
+                    var body = markup.substring(4, markup.length - 3);
+                    if (body.indexOf('--') >= 0 || body.charAt(body.length - 1) === '-')
+                        fail('Недопустимое содержимое XML-комментария.');
+                }
+                if (t.kind === 'pi') {
+                    if (!/^<\?[A-Za-z_\u0080-\uFFFF][A-Za-z0-9_.:\u0080-\uFFFF-]*(?:[ \t\r\n][\s\S]*)?\?>$/.test(markup))
+                        fail('Некорректная инструкция XML внутри MathML.');
+                    if (/^<\?xml(?:[ \t\r\n]|\?>)/i.test(markup)) fail('XML-декларация внутри MathML.');
+                }
+                pieces.push(markup);
+            }
+            pos = t.end;
+        }
+        if (rootStart >= 0 || stack.length) fail('Корневой элемент MathML не закрыт.');
+        } catch (error) {
+            error.mtXMLStart = rootStart >= 0 ? rootStart : at;
+            error.mtBOM = bom; error.mtBOMStart = bomStart;
+            throw error;
+        }
+        return roots;
+    }
+
+    function utf16MathOffsets(bytes, encodedName) {
+        var offsets = 0, at = -1;
+        while (offsets !== 3 && (at = bytes.indexOf(encodedName, at + 1)) >= 0)
+            offsets |= 1 << (at & 1);
+        return offsets;
+    }
+
+    function extractBlock(block) {
+        var bytes = block.bytes, modes = [{mode: 'bytes', text: bytes, offset: 0}], hits = [], failures = [];
+        if (bytes.indexOf('<\x00') >= 0 || bytes.indexOf('\x00<') >= 0) {
+            // Each UTF-16 view needs an aligned literal 'math' to pass the root search.
+            var leOffsets = utf16MathOffsets(bytes, 'm\x00a\x00t\x00h\x00');
+            var beOffsets = utf16MathOffsets(bytes, '\x00m\x00a\x00t\x00h');
+            for (var offset = 0; offset < 2; offset++) {
+                if (leOffsets & (1 << offset))
+                    modes.push({mode: 'le', text: utf16View(bytes, 'le', offset), offset: offset});
+                if (beOffsets & (1 << offset))
+                    modes.push({mode: 'be', text: utf16View(bytes, 'be', offset), offset: offset});
+            }
+        }
+        for (var n = 0; n < modes.length; n++) {
+            var candidate = modes[n];
+            if (!/<(?:[A-Za-z_\u0080-\uFFFF][A-Za-z0-9_.\u0080-\uFFFF-]*:)?math/.test(candidate.text)) continue;
+            try {
+                var found = scanRoots(candidate.text, block.packed, candidate.mode, bytes, candidate.offset);
+                for (var j = 0; j < found.length; j++) {
+                    found[j].start = candidate.offset + found[j].start * (candidate.mode === 'bytes' ? 1 : 2);
+                    found[j].end = candidate.offset + found[j].end * (candidate.mode === 'bytes' ? 1 : 2);
+                    found[j].mode = candidate.mode;
+                    hits.push(found[j]);
+                }
+            } catch (e) {
+                failures.push({error: e, mode: candidate.mode, bom: e.mtBOM, bomStart: e.mtBOMStart,
+                    start: candidate.offset + e.mtXMLStart * (candidate.mode === 'bytes' ? 1 : 2)});
+            }
+        }
+        if (!hits.length && failures.length) throw failures[0].error;
+        // One scan yields non-overlapping roots in file order.
+        if (modes.length === 1) return hits;
+        function matchesBOM(hit, marker) {
+            return hit.mode === marker.bom && (marker.bom === 'bytes' || (hit.start - marker.bomStart) % 2 === 0);
+        }
+        var filtered = [], h;
+        for (n = 0; n < hits.length; n++) {
+            var shadowed = false;
+            for (h = 0; h < hits.length; h++) {
+                if (h !== n && hits[h].bom && hits[n].start >= hits[h].start - 1 &&
+                        hits[n].end <= hits[h].end + 1 && !matchesBOM(hits[n], hits[h])) {
+                    shadowed = true; break;
+                }
+            }
+            if (!shadowed) filtered.push(hits[n]);
+        }
+        hits = filtered;
+        hits.sort(function (a, b) { return a.start - b.start || b.end - a.end; });
+        var accepted = [], contained;
+        for (n = 0; n < hits.length; n++) {
+            contained = false;
+            for (h = 0; h < accepted.length; h++) {
+                // A shifted opposite-endian view can lose the first '<' and
+                // mistake a nested <math> for another independent equation.
+                if (hits[n].start > accepted[h].start + 1 && hits[n].end <= accepted[h].end + 1) {
+                    contained = true; break;
+                }
+            }
+            if (!contained) accepted.push(hits[n]);
+        }
+        for (n = 0; n < failures.length; n++) {
+            contained = false;
+            for (h = 0; h < accepted.length; h++) {
+                if (failures[n].bom && Math.abs(failures[n].start - accepted[h].start) <= 1 &&
+                        !matchesBOM(accepted[h], failures[n])) continue;
+                if (failures[n].mode !== accepted[h].mode && failures[n].start >= accepted[h].start - 1 &&
+                        failures[n].start < accepted[h].end) { contained = true; break; }
+            }
+            if (!contained) throw failures[n].error;
+        }
+        return accepted;
+    }
+    function extract(bytes, format) {
+        var ext = String(format || '').toLowerCase().replace(/^\./, '');
+        var blocks;
+        if (ext === 'eps') blocks = epsBlocks(bytes);
+        else if (ext === 'gif') blocks = gifBlocks(bytes);
+        else if (ext === 'wmf') blocks = wmfBlocks(bytes);
+        else fail('Поддерживаются только EPS, WMF и GIF.');
+        var result = null;
+        for (var p = 0; p < blocks.length; p++) {
+            var block = blocks[p];
+            if (blocks.mathTypeTagged && !block.tagged) continue;
+            var found = extractBlock(block);
+            for (var j = 0; j < found.length; j++) {
+                if (!result) result = found[j];
+                else if (result.mathml !== found[j].mathml)
+                    fail('В файле найдены разные блоки MathML или неоднозначная кодировка.');
+            }
+        }
+        return result;
+    }
+    return {extract: extract};
+}

@@ -1,0 +1,197 @@
+﻿(function() {
+    var MARKER_LIMIT = 512, HEADER_LIMIT = 8192;
+    var requestIdPattern = /^[A-Za-z0-9_-]{1,128}$/;
+    var terminalPattern = /^(Succeeded|Warning|Failed|Cancelled|LaunchFailed)$/i;
+    var resultPattern = /^(Succeeded|Partial|Failed|Cancelled)$/i;
+
+    function markerFor(iniFile) {
+        if (!/^MTGate(?:Convert)?\.ini$/i.test(iniFile.name)) throw Error("Unsupported MTGate request file");
+        return new File(iniFile.fullName.replace(/\.ini$/i, '.done'));
+    }
+
+    function invalidate(iniFile, writeId) {
+        var marker = markerFor(iniFile);
+        if (!marker.exists || marker.remove() || !markerFor(iniFile).exists) return;
+        // An older marker is ignored by isComplete even if its file cannot be removed.
+        if (requestIdPattern.test(writeId || '')) {
+            var existing = readMarker(markerFor(iniFile));
+            if (existing && existing[1] !== writeId) return;
+        }
+        var russian = String($.locale).toLowerCase().indexOf('ru') === 0;
+        throw Error((russian ? 'Не удалось удалить отметку завершения MTGate. ' :
+            'Cannot remove the MTGate completion marker. ') + marker.fsName +
+            (marker.error ? ' (' + marker.error + ')' : ''));
+    }
+
+    function readBounded(file, limit, entire) {
+        var f = new File(file.fullName), size, count, text;
+        f.encoding = 'BINARY';
+        if (!f.open('r')) return null;
+        try {
+            f.encoding = 'BINARY';
+            if (!f.seek(0, 0)) return null;
+            size = f.length;
+            if (size < 1 || (entire && size > limit)) return null;
+            count = Math.min(size, limit);
+            text = f.read(count);
+            if (f.error || typeof text !== 'string' || text.length !== count || f.length !== size) return null;
+            return text;
+        } finally {
+            f.close();
+        }
+    }
+
+    function fileStamp(iniFile) {
+        var f = new File(iniFile.fullName), size, modified, time;
+        if (!f.exists) return null;
+        size = f.length;
+        modified = f.modified;
+        if (!modified || typeof modified.getTime !== 'function') return null;
+        time = modified.getTime();
+        if (size < 2 || size % 2 !== 0 || !isFinite(time) || time < 0) return null;
+        return size + '|' + time;
+    }
+
+    function trim(text) {
+        return text.replace(/^\s+|\s+$/g, '');
+    }
+
+    // Only complete lines of the bounded UTF-16LE prefix are considered.
+    function readHeader(iniFile) {
+        var raw = readBounded(iniFile, HEADER_LIMIT, false);
+        if (raw === null || raw.substr(0, 2) !== '\xFF\xFE') return null;
+        var i, line, match, active, pos, name, value;
+        var lines = decodeLittleEndian(raw).split(/\r\n|\n|\r/), sections = {};
+        // Writers terminate each line. The last fragment may be outside the read window.
+        for (i = 0; i < lines.length - 1; i++) {
+            line = trim(lines[i]);
+            if (line.indexOf('\x00') >= 0) return null;
+            if (!line || line.charAt(0) === ';' || line.charAt(0) === '#') continue;
+            if (line.charAt(0) === '[') {
+                match = /^\[([^\]]+)\]\s*(?:[;#].*)?$/.exec(line);
+                if (!match) return null;
+                name = trim(match[1]).toLowerCase();
+                active = null;
+                if (name === 'command' || name === 'processing') {
+                    if (sections[name]) return null;
+                    active = sections[name] = {};
+                }
+                continue;
+            }
+            if (!active) continue;
+            pos = line.indexOf('=');
+            if (pos < 1) return null;
+            name = '$' + trim(line.substr(0, pos)).toLowerCase();
+            if (active[name] !== undefined) return null;
+            value = trim(line.substr(pos + 1));
+            if (value.length >= 2 && ((value.charAt(0) === '"' && value.charAt(value.length - 1) === '"') ||
+                (value.charAt(0) === "'" && value.charAt(value.length - 1) === "'")))
+                value = value.substr(1, value.length - 2);
+            active[name] = value;
+        }
+        return sections;
+    }
+
+    function matchesHeader(iniFile, id, status) {
+        var sections = readHeader(iniFile);
+        if (!sections || !sections.command || !sections.processing) return false;
+        var command = sections.command, processing = sections.processing;
+        var type = command.$type, isConvertIni = /^MTGateConvert\.ini$/i.test(iniFile.name);
+        var expectedType = isConvertIni ? /^(ConvertEquations|3)$/i :
+            /^(EditEquation|0|NewEquation|5|ConvertEquations|3)$/i;
+        return command.$protocolversion === '1' && command.$requestid === id &&
+            expectedType.test(type || '') && processing.$requestid === id &&
+            terminalPattern.test(processing.$status || '') &&
+            processing.$status.toLowerCase() === status.toLowerCase();
+    }
+
+    function readMarker(marker) {
+        if (!marker.exists) return null;
+        var text = readBounded(marker, MARKER_LIMIT, true);
+        if (text === null) return null;
+        var match = /^1\|([A-Za-z0-9_-]{1,128})\|([A-Za-z]+)\|(\d+\|\d+)\r\n$/.exec(text);
+        return match && terminalPattern.test(match[2]) ? match : null;
+    }
+
+    function isComplete(iniFile) {
+        try {
+            var match = readMarker(markerFor(iniFile));
+            if (!match) return false;
+            var stamp = fileStamp(iniFile);
+            return stamp === match[3] && matchesHeader(iniFile, match[1], match[2]) &&
+                fileStamp(iniFile) === stamp;
+        } catch (ignored) {
+            return false;
+        }
+    }
+
+    function publish(marker, text) {
+        var token = String(new Date().getTime()) + '-' + Math.floor(Math.random() * 2147483647);
+        var path = marker.fullName + '.tmp-' + token, temp = new File(path);
+        if (temp.exists) return false;
+        try {
+            temp.encoding = 'BINARY';
+            if (!temp.open('w')) return false;
+            var written = false;
+            try {
+                temp.encoding = 'BINARY';
+                written = temp.write(text) && !temp.error;
+            } finally {
+                if (!temp.close()) written = false;
+            }
+            return written && readBounded(temp, MARKER_LIMIT, true) === text &&
+                !new File(marker.fullName).exists && temp.rename(marker.name);
+        } finally {
+            var left = new File(path);
+            if (left.exists) left.remove();
+        }
+    }
+
+    function decodeLittleEndian(raw) {
+        var chars = [], i;
+        for (i = 2; i + 1 < raw.length; i += 2)
+            chars.push(String.fromCharCode(raw.charCodeAt(i) | (raw.charCodeAt(i + 1) << 8)));
+        return chars.join('');
+    }
+
+    function lockOwner(iniFile) {
+        var file = new File(iniFile.parent.fullName + '/MTGate.lock/Owner.txt');
+        var raw = readBounded(file, MARKER_LIMIT, true);
+        if (raw === null) return '';
+        if (raw.substr(0, 2) === '\xFF\xFE') {
+            if (raw.length % 2 !== 0) return '';
+            raw = decodeLittleEndian(raw);
+        } else if (raw.substr(0, 3) === '\xEF\xBB\xBF') raw = raw.substr(3);
+        return trim(raw);
+    }
+
+    // Call only after validating the request/result and committing terminal Processing.
+    // Optional marker failures leave the normal recovery path available.
+    function markComplete(iniFile, id, status, resultId, resultStatus, resultCode, ownerId, journal) {
+        if (!requestIdPattern.test(id || '') || id !== resultId || !terminalPattern.test(status || '') ||
+            !resultPattern.test(resultStatus || '') || typeof resultCode !== 'string' ||
+            /^CancelledBeforeStart$/i.test(resultCode)) return false;
+        try {
+            ownerId = ownerId === undefined ? id : ownerId;
+            if (!requestIdPattern.test(ownerId || '') || lockOwner(iniFile) !== ownerId) return false;
+            var stamp = fileStamp(iniFile);
+            if (stamp === null || !matchesHeader(iniFile, id, status) || fileStamp(iniFile) !== stamp ||
+                lockOwner(iniFile) !== ownerId) return false;
+            invalidate(iniFile);
+            if (publish(markerFor(iniFile), '1|' + id + '|' + status + '|' + stamp + '\r\n')) return true;
+            logFailure('Cannot write, verify or install completion marker.');
+        } catch (error) {
+            logFailure(error.message || String(error));
+        }
+        return false;
+
+        function logFailure(message) {
+            try {
+                if (journal) journal.write('WARNING', 'MTGATE_DONE', iniFile.fsName,
+                    'RequestId=' + id + '; ' + message);
+            } catch (ignored) {}
+        }
+    }
+
+    return {isComplete: isComplete, invalidate: invalidate, markComplete: markComplete};
+})();

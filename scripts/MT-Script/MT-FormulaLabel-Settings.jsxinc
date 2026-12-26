@@ -1,0 +1,483 @@
+﻿/* Settings and Eqn filename allocation for the label scripts. ExtendScript ES3. */
+function MTFormulaLabelSettings(ctx, globalLanguageOnly) {
+    var tr = ctx.tr, documentFolder = globalLanguageOnly ? null : savedDocumentFolder();
+    var values = {
+        myLanguage: 'English',
+        myCP: true,
+        myEPS_WMF: '.eps'
+    };
+    var common = [
+        ['General', 'Language', 'myLanguage', 'language', 14],
+        ['General', 'ShowProgress', 'myCP', 'bool', 7]
+    ];
+    var outputFormat = [['Equations', 'Format', 'myEPS_WMF', 'format', 16]];
+    var globalFile = iniIn(ctx.scriptFolder);
+    var localFile = documentFolder ? iniIn(documentFolder) : null;
+    var settingsReady = false, folderState = null;
+    var linkedNames = {}, embeddedNames = {}, allocatedNames = {};
+    var sourceFolderWidths = {}, sourceReservations = {}, sourceAllocations = {};
+    var sourceNamesReady = false;
+    var scannedNames = {}, scannedNameCount = 0, maxScannedNames = 8192;
+
+    if (globalLanguageOnly) {
+        // The empty-document report should also work before the kit is configured.
+        try {
+            if (globalFile.exists) merge([common[0]], readIni(globalFile), globalFile);
+        } catch (unavailableLanguage) { return 'English'; }
+        return values.myLanguage;
+    }
+    if (!globalFile.exists)
+        fail('Global settings are missing. Open MT-Dialog to configure MT-Script.',
+            'Глобальный mtscript.ini отсутствует. Откройте MT-Dialog и настройте MT-Script.', globalFile.fsName);
+    var globalIni = readIni(globalFile);
+    merge(common, globalIni, globalFile);
+    if (localFile && !localFile.exists) {
+        var migrateLocal = $.evalFile(new File(ctx.scriptFolder.fullName + '/MT-SettingsMigration.jsxinc'));
+        localFile = migrateLocal(documentFolder, ctx.scriptFolder, values.myLanguage === 'Russian');
+    }
+    var localIni = localFile && localFile.exists && path(localFile) !== path(globalFile)
+        ? readIni(localFile) : null;
+    if (localIni) merge(common, localIni, localFile);
+
+    function fail(en, ru, detail) {
+        var suffix = detail ? '\n' + detail : '';
+        var error = Error((values.myLanguage === 'Russian' ? ru : tr(en, ru)) + suffix);
+        error.mtEnglish = en + suffix;
+        error.mtBatchFailure = true;
+        throw error;
+    }
+
+    function trim(s) {
+        return String(s).replace(/^\s+|\s+$/g, '');
+    }
+
+    function unquote(value) {
+        var first = value.charAt(0);
+        if (value.length > 1 && (first === '"' || first === "'") &&
+                value.charAt(value.length - 1) === first)
+            return value.substring(1, value.length - 1);
+        return value;
+    }
+
+    function savedDocumentFolder() {
+        // filePath throws or is absent for a document without a local path.
+        try {
+            var folder = ctx.doc && ctx.doc.filePath;
+            return folder && folder.fullName ? new Folder(folder.fullName) : null;
+        } catch (noPath) { return null; }
+    }
+
+    function caseFold(s) {
+        return File.fs === 'Windows' ? s.toLowerCase() : s;
+    }
+
+    function fileSystemPath(value, fromLink) {
+        if (value instanceof File) return value.fullName;
+        value = String(value);
+        // MT-Dialog saves .eqp as File.fsName, but configured folders can be URI paths.
+        // A native Link.filePath can be mistaken for a URI in CS4.
+        var nativeWindows = File.fs === 'Windows' && /^(?:[A-Za-z]:(?:\\|\/)|\\\\)/.test(value);
+        var cs4Link = fromLink && ctx.hostVersion >= 6 && ctx.hostVersion < 7;
+        return nativeWindows || cs4Link ? value.replace(/%/g, '%25') : value;
+    }
+
+    function path(f) {
+        var target = f;
+        try { if (f.alias) target = f.resolve() || f; } catch (ignoredAlias) {}
+        return caseFold(target.fullName);
+    }
+
+    function iniIn(folder) {
+        return new File(folder.fullName + '/mtscript.ini');
+    }
+
+    function readString(file, encoding, skip) {
+        var f = new File(file.fullName), s;
+        f.encoding = encoding;
+        if (!f.open('r')) fail('Unable to read settings.', 'Не удалось прочитать настройки.', f.fsName + '\n' + f.error);
+        try {
+            // InDesign can auto-detect a BOM during open().
+            f.encoding = encoding;
+            if (!f.seek(skip, 0)) fail('Unable to read settings.', 'Не удалось прочитать настройки.', f.fsName);
+            s = f.read();
+            if (typeof s !== 'string' || f.error || (encoding === 'BINARY' && s.length !== f.length))
+                fail('Unable to read the complete settings file.', 'Не удалось прочитать файл настроек полностью.', f.fsName);
+        } finally {
+            f.close();
+        }
+        return s;
+    }
+
+    function readIni(file) {
+        var raw = readString(file, 'BINARY', 0), bom = raw.substr(0, 2);
+        var isLE = bom === '\xFF\xFE' || (raw.length > 1 && raw.charCodeAt(1) === 0);
+        var isBE = bom === '\xFE\xFF' || (raw.length > 1 && raw.charCodeAt(0) === 0);
+        var skip = bom === '\xFF\xFE' || bom === '\xFE\xFF' ? 2 : 0;
+        var chars, source, i, lo, hi;
+        if (isLE || isBE) {
+            if ((raw.length - skip) % 2)
+                fail('Incomplete UTF-16 settings file.', 'Неполный файл настроек UTF-16.', file.fsName);
+            chars = [];
+            lo = isLE ? 0 : 1;
+            hi = isLE ? 1 : 0;
+            for (i = skip; i < raw.length; i += 2)
+                chars.push(String.fromCharCode(raw.charCodeAt(i + lo) | (raw.charCodeAt(i + hi) << 8)));
+            source = chars.join('');
+        } else if (raw.substr(0, 3) === '\xEF\xBB\xBF') {
+            source = readString(file, 'UTF-8', 3);
+        } else {
+            // The original settings reader treats unmarked legacy text as CP1251.
+            source = readString(file, 'CP1251', 0);
+        }
+        var lines = source.replace(/^\uFEFF/, '').split(/\r\n|\r|\n/);
+        var result = {keys: {}, lines: lines, sectioned: false}, section = '', line, match, index, key, val;
+        for (i = 0; i < lines.length; i++) {
+            line = trim(lines[i]);
+            if (!line || /^[;#]/.test(line)) continue;
+            match = /^\[([^\]]+)\]\s*(?:[;#].*)?$/.exec(line);
+            if (match) {
+                section = trim(match[1]).toLowerCase();
+                result.sectioned = true;
+                continue;
+            }
+            index = line.indexOf('=');
+            if (!section || index < 0) continue;
+            key = trim(line.substring(0, index)).toLowerCase();
+            val = trim(line.substring(index + 1));
+            result.keys['$' + section + '\n' + key] = unquote(val);
+        }
+        if (!result.sectioned && (lines.length < 15 || !/^(PC|Mac)$/i.test(trim(lines[13])) ||
+                !/^(English|Russian)$/i.test(trim(lines[14]))))
+            fail('Unrecognized settings file format.', 'Неизвестный формат файла настроек.', file.fsName);
+        return result;
+    }
+
+    function setting(ini, section, key) {
+        return ini ? ini.keys['$' + section.toLowerCase() + '\n' + key.toLowerCase()] : undefined;
+    }
+
+    function valueOf(raw, type) {
+        var s = trim(raw).toLowerCase();
+        if (type === 'bool') {
+            if (s === '1' || s === 'true') return true;
+            if (s === '0' || s === 'false') return false;
+        } else if (type === 'language') {
+            if (s === 'ru' || s === 'russian') return 'Russian';
+            if (s === 'en' || s === 'english') return 'English';
+        } else if (type === 'format') {
+            if (/^\.(eps|wmf|gif)$/.test(s)) return s;
+        }
+        return undefined;
+    }
+
+    function merge(schema, ini, file) {
+        var i, entry, raw, converted;
+        for (i = 0; i < schema.length; i++) {
+            entry = schema[i];
+            raw = ini.sectioned ? setting(ini, entry[0], entry[1]) :
+                (entry[4] < 0 ? undefined : ini.lines[entry[4]]);
+            if (raw === undefined) continue;
+            if (!ini.sectioned) raw = unquote(trim(raw));
+            converted = valueOf(raw, entry[3]);
+            if (converted === undefined)
+                fail('Invalid MT-Script setting.', 'Некорректная настройка MT-Script.',
+                    file.fsName + '\n' + entry[0] + '/' + entry[1] + ' = ' + raw);
+            values[entry[2]] = converted;
+            if (entry[2] === 'myLanguage' && !globalLanguageOnly && ctx.setLanguage)
+                ctx.setLanguage(converted);
+        }
+    }
+
+    function prepare() {
+        if (settingsReady) return;
+        merge(outputFormat, globalIni, globalFile);
+        if (localIni) merge(outputFormat, localIni, localFile);
+        settingsReady = true;
+    }
+
+    function expression(name) {
+        return /^Eqn(\d+)\.(eps|wmf|gif)$/i.exec(name);
+    }
+
+    // Decimal strings keep the full precision of long Eqn numbers.
+    function normalized(n) {
+        return n.replace(/^0+(?=\d)/, '');
+    }
+
+    function next(n) {
+        var digits = n.split(''), i = digits.length - 1;
+        while (i >= 0 && digits[i] === '9') digits[i--] = '0';
+        if (i < 0) digits.unshift('1');
+        else digits[i] = String(Number(digits[i]) + 1);
+        return digits.join('');
+    }
+
+    function padded(n, width) {
+        while (n.length < width) n = '0' + n;
+        return n;
+    }
+
+    function allocationProgress(done, total, name) {
+        ctx.progress(tr('Preparing the equation folder', 'Подготовка папки формул'), done, total, name || '');
+        return ctx.cancelled();
+    }
+
+    function choose(choices, title) {
+        if (ctx.cancelled()) return null;
+        if (choices.length === 1) return choices[0].value;
+        var dialog = new Window('dialog', title);
+        var list = dialog.add('dropdownlist', undefined, []), i;
+        for (i = 0; i < choices.length; i++) list.add('item', choices[i].label);
+        list.selection = 0;
+        list.preferredSize.width = 550;
+        var buttons = dialog.add('group');
+        buttons.add('button', undefined, tr('OK', 'ОК'), {name: 'ok'});
+        buttons.add('button', undefined, tr('Cancel', 'Отмена'), {name: 'cancel'});
+        return dialog.show() === 1 && list.selection ? choices[list.selection.index].value : null;
+    }
+
+    function majorityFolder() {
+        var links = ctx.doc.links, folders = {}, choices = [], best = 0, total = links.length;
+        var i, link, status, name, file, folder, key, entry, sourcePath;
+        for (i = 0; i < total; i++) {
+            if (i % 32 === 0 && allocationProgress(i, total)) return null;
+            try {
+                link = links.item ? links.item(i) : links[i];
+                status = link.status;
+                name = String(link.name);
+                if (status === LinkStatus.LINK_EMBEDDED) {
+                    if (expression(name)) embeddedNames['$' + caseFold(name)] = true;
+                    continue;
+                }
+                sourcePath = link.filePath;
+                if (!sourcePath) {
+                    if (expression(name)) embeddedNames['$' + caseFold(name)] = true;
+                    continue;
+                }
+                file = new File(fileSystemPath(sourcePath, true));
+                name = File.decode(file.name);
+                if (!expression(name)) continue;
+                folder = file.parent;
+                key = '$' + path(folder);
+                linkedNames[key + '/' + caseFold(name)] = true;
+                if (!file.exists) continue;
+                entry = folders[key];
+                if (!entry) entry = folders[key] = {folder: folder, count: 0};
+                entry.count++;
+                best = Math.max(best, entry.count);
+            } catch (ignoredInaccessibleLink) {
+                // The source collector diagnoses inaccessible links individually.
+            }
+        }
+        for (key in folders) if (folders.hasOwnProperty(key) && folders[key].count === best)
+            choices.push({value: folders[key].folder, label: folders[key].folder.fsName + ' (' + best + ')'});
+        choices.sort(function(a, b) { return a.label === b.label ? 0 : a.label < b.label ? -1 : 1; });
+        if (!choices.length) return undefined;
+        return choose(choices, tr('Choose the destination folder (equal counts)',
+            'Выберите папку назначения (одинаковое число размещений)'));
+    }
+
+    function configuredFolder() {
+        var entry = setting(localIni, 'Latex2MathType', 'Folder') || setting(localIni, 'NewEq', 'Folder');
+        if (entry) return new Folder(fileSystemPath(entry, false));
+        return documentFolder ? new Folder(documentFolder.fullName + '/Equations') : null;
+    }
+
+    function scan(folder, width, cacheNames) {
+        var max = '0', widths = {}, best = 0, choices = [];
+        var selectWidth = width === undefined;
+        var files = folder.getFiles(), i, match, key, name, nameKey, parsed, number, digits;
+        if (!files || typeof files.length !== 'number')
+            fail('Unable to list the equation folder.', 'Не удалось прочитать папку формул.', folder.fsName);
+        for (i = 0; i < files.length; i++) {
+            if (i % 32 === 0 && allocationProgress(i, files.length, folder.fsName)) return null;
+            if (!(files[i] instanceof File)) continue;
+            name = files[i].name;
+            // Cache only the interpretation of an exact name from the fresh listing.
+            nameKey = cacheNames && typeof name === 'string' ? '$' + name : '';
+            if (nameKey && Object.prototype.hasOwnProperty.call(scannedNames, nameKey)) {
+                parsed = scannedNames[nameKey];
+                if (!parsed) continue;
+                number = parsed.number;
+                digits = parsed.width;
+            } else {
+                match = expression(File.decode(name));
+                if (match) {
+                    number = normalized(match[1]);
+                    digits = match[1].length;
+                }
+                if (nameKey && scannedNameCount < maxScannedNames) {
+                    scannedNames[nameKey] = match ? {number: number, width: digits} : null;
+                    scannedNameCount++;
+                }
+                if (!match) continue;
+            }
+            if (number.length > max.length || (number.length === max.length && number > max)) max = number;
+            if (!selectWidth) continue;
+            key = '$' + digits;
+            widths[key] = (widths[key] || 0) + 1;
+            best = Math.max(best, widths[key]);
+        }
+        if (selectWidth) {
+            for (key in widths) if (widths.hasOwnProperty(key) && widths[key] === best) {
+                width = Number(key.substr(1));
+                choices.push({value: width, label: 'Eqn' + padded('1', width) + ' (' + best + ')'});
+            }
+            choices.sort(function(a, b) { return a.value - b.value; });
+            width = choices.length ? choose(choices, tr('Choose the equation number format', 'Выберите шаблон номера формулы')) : 4;
+        }
+        return width === null ? null : {folder: folder, key: '$' + path(folder), width: width, max: max};
+    }
+
+    function selectFolder() {
+        if (allocationProgress(0, 0)) return null;
+        var folder = majorityFolder(), proposal, start, prompt;
+        if (folder === undefined) {
+            proposal = configuredFolder();
+            if (proposal && proposal.exists) folder = proposal;
+            else {
+                start = proposal && proposal.parent;
+                if (!start || !start.exists)
+                    start = documentFolder && documentFolder.exists ? documentFolder : ctx.scriptFolder;
+                prompt = tr('Choose the equation folder', 'Выберите папку формул');
+                folder = start && start.exists ? start.selectDlg(prompt) : Folder.selectDialog(prompt);
+            }
+        }
+        if (!folder || allocationProgress(0, 0)) return null;
+        if (!folder.exists) fail('The equation folder is unavailable.', 'Папка для формул недоступна.', folder.fsName);
+        if (folder.alias) folder = folder.resolve();
+        if (!folder || !folder.exists) fail('The equation folder is unavailable.', 'Папка для формул недоступна.');
+        return scan(folder);
+    }
+
+    function allocate() {
+        prepare();
+        if (!folderState) folderState = selectFolder();
+        if (!folderState) {
+            if (typeof ctx.cancel === 'function') ctx.cancel();
+            return null;
+        }
+        var name, key, file, destination;
+        while (!ctx.cancelled()) {
+            folderState.max = next(folderState.max);
+            name = 'Eqn' + padded(folderState.max, folderState.width) + values.myEPS_WMF;
+            key = folderState.key + '/' + caseFold(name);
+            if (allocatedNames[key] || linkedNames[key] || embeddedNames['$' + caseFold(name)]) continue;
+            destination = folderState.folder.fullName + '/' + name;
+            file = new File(destination);
+            if (file.exists || new Folder(destination).exists) continue;
+            allocatedNames[key] = true;
+            // MTFileTools publishes without overwrite even if a concurrent caller uses this name.
+            return file;
+        }
+        return null;
+    }
+
+    function reserveSourceNames() {
+        if (sourceNamesReady) return true;
+        var links = ctx.doc.links, total = links.length, i, link, name, sourcePath, file, key;
+        for (i = 0; i < total; i++) {
+            if (i % 32 === 0 && allocationProgress(i, total)) return false;
+            try {
+                link = links.item ? links.item(i) : links[i];
+                name = String(link.name);
+                if (link.status === LinkStatus.LINK_EMBEDDED) {
+                    if (expression(name)) embeddedNames['$' + caseFold(name)] = true;
+                    continue;
+                }
+                sourcePath = link.filePath;
+                if (!sourcePath) {
+                    if (expression(name)) embeddedNames['$' + caseFold(name)] = true;
+                    continue;
+                }
+                file = new File(fileSystemPath(sourcePath, true));
+                name = File.decode(file.name);
+                if (!expression(name)) continue;
+                key = '$' + path(file.parent);
+                // Missing links still own their names: creating that name could
+                // silently restore another placement with unrelated contents.
+                linkedNames[key + '/' + caseFold(name)] = true;
+            } catch (ignoredSourceName) {
+                // The source collector diagnoses inaccessible links individually.
+            }
+        }
+        sourceNamesReady = true;
+        return !ctx.cancelled();
+    }
+
+    function sourceFolder(row) {
+        var folder = null;
+        if (row.linkPath) {
+            try {
+                folder = new File(fileSystemPath(row.linkPath, true)).parent;
+                if (folder.alias) folder = folder.resolve();
+                if (!folder || !folder.exists) folder = null;
+            } catch (unavailableOriginalFolder) { folder = null; }
+        }
+        if (folder) return folder;
+        if (!row.embedded)
+            fail('The source equation folder is unavailable.', 'Папка исходной формулы недоступна.', row.linkPath);
+
+        // An embedded equation has no live external source. Its historical
+        // folder is preferred; otherwise use the established destination choice.
+        // Never publish beside the temporary duplicate used for extraction.
+        if (!folderState) folderState = selectFolder();
+        if (!folderState) {
+            if (typeof ctx.cancel === 'function') ctx.cancel();
+            return null;
+        }
+        folder = folderState.folder;
+        if (typeof ctx.warn === 'function') {
+            var en = 'The embedded equation has no accessible original folder. New equation folder: ' + folder.fsName;
+            var ru = 'Исходная папка встроенной формулы недоступна. Папка новой формулы: ' + folder.fsName;
+            ctx.warn(row, tr(en, ru), en);
+        }
+        return folder;
+    }
+
+    function allocateForSource(row) {
+        if (!row || !/^(eps|wmf|gif)$/.test(row.extension))
+            fail('The original equation format is unavailable.', 'Не удалось определить формат исходной формулы.');
+        // Do not call prepare(): MathML keeps the source type and profile,
+        // independently of the default Equations/Format and preference file.
+        if (!reserveSourceNames()) return null;
+        var folder = sourceFolder(row);
+        if (!folder || allocationProgress(0, 0, folder.fsName)) return null;
+        var folderKey = '$' + path(folder), width = sourceFolderWidths[folderKey];
+        if (width === undefined && folderState && folderState.key === folderKey)
+            width = folderState.width;
+        // Refresh the maximum across every source format, keeping the user's width choice.
+        var state = scan(folder, width, true);
+        if (!state) {
+            if (typeof ctx.cancel === 'function') ctx.cancel();
+            return null;
+        }
+        sourceFolderWidths[folderKey] = state.width;
+        var name, key, numberKey, file, destination;
+        while (!ctx.cancelled()) {
+            state.max = next(state.max);
+            numberKey = state.key + '/' + state.max;
+            if (sourceReservations[numberKey]) continue;
+            name = 'Eqn' + padded(state.max, state.width) + '.' + row.extension;
+            key = state.key + '/' + caseFold(name);
+            if (allocatedNames[key] || linkedNames[key] || embeddedNames['$' + caseFold(name)]) continue;
+            destination = state.folder.fullName + '/' + name;
+            file = new File(destination);
+            if (file.exists || new Folder(destination).exists) continue;
+            sourceReservations[numberKey] = true;
+            sourceAllocations['$' + caseFold(file.fullName)] = numberKey;
+            return file;
+        }
+        return null;
+    }
+
+    function releaseSourceAllocation(file) {
+        var key = '$' + caseFold(file.fullName), numberKey = sourceAllocations[key];
+        if (numberKey === undefined) return;
+        delete sourceReservations[numberKey];
+        delete sourceAllocations[key];
+    }
+
+    return {values: values, allocate: allocate, allocateForSource: allocateForSource,
+        releaseSourceAllocation: releaseSourceAllocation};
+}

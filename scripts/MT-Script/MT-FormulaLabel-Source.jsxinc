@@ -1,0 +1,883 @@
+/* Source selection and equation extraction shared by the label scripts.
+ * ExtendScript ES3. The real document is never unembedded by this module.
+ */
+function MTFormulaLabelSource(ctx) {
+    var tr = ctx.tr;
+    var temporaryRoot = null;
+    var temporaryFolders = [];
+    var hiddenDocuments = [];
+    var savedInteraction = null;
+    var cache = {};
+    var cacheEntries = 0;
+    var cacheBytes = 0;
+    var retainedSourceBytes = 0;
+    var lastMathML = null;
+    var matchingProfiles = 0;
+    var hiddenLabelKey = 'MT-FormulaLabel.TempOwner';
+    var cs4 = ctx.hostVersion >= 6 && ctx.hostVersion < 7;
+    var cacheLimit = 6 * 1024 * 1024;
+    var byteSnapshotLimit = 256 * 1024;
+
+    function fail(code, english, russian, detail) {
+        var e = Error(tr(english, russian) + (detail ? ' ' + detail : ''));
+        e.mtCode = code;
+        e.mtDetail = detail || '';
+        e.mtEnglish = english + (detail ? ' ' + detail : '');
+        throw e;
+    }
+
+    function valid(value) {
+        try { return value !== undefined && value !== null && value.isValid !== false; }
+        catch (ignored) { return false; }
+    }
+
+    function optional(value, name) {
+        try { return valid(value) ? value[name] : null; }
+        catch (ignored) { return null; }
+    }
+
+    function kind(value) {
+        try { return value.constructor.name; }
+        catch (ignored) { return ''; }
+    }
+
+    function concrete(value) {
+        if (!valid(value)) fail('INVALID_OBJECT', 'The object is unavailable.', 'Объект недоступен.');
+        if (!value.getElements) return value;
+        var objects = value.getElements();
+        if (objects.length !== 1 || !valid(objects[0]))
+            fail('INVALID_OBJECT', 'The object is unavailable or ambiguous.', 'Объект недоступен или неоднозначен.');
+        return objects[0];
+    }
+
+    function item(collection, index) {
+        return concrete(collection.item ? collection.item(index) : collection[index]);
+    }
+
+    function documentOf(value) {
+        var count = 0;
+        while (valid(value) && count++ < 150) {
+            if (kind(value) === 'Document') return concrete(value);
+            value = optional(value, 'parent');
+        }
+        return null;
+    }
+
+    function numericId(value) {
+        try {
+            var id = value.id;
+            if (id !== null && id !== undefined) {
+                // ExtendScript can defer the native getter until this conversion.
+                id = Number(id);
+                if (isFinite(id)) return id;
+            }
+        } catch (unavailableId) {}
+        return null;
+    }
+
+    function identity(value) {
+        value = concrete(value);
+        var type = kind(value), id, tableId, specifier;
+        if (type === 'Cell' && ctx.hostVersion >= 6 && ctx.hostVersion < 9) {
+            tableId = numericId(value.parentRow.parent);
+            id = numericId(value);
+            if (tableId !== null && id !== null) return 'Table:' + tableId + ':Cell:' + id;
+        }
+        if (!/^(Cell|Character|InsertionPoint|Line|Paragraph|Text|TextColumn|TextStyleRange|Word)$/.test(type)) {
+            id = numericId(value);
+            if (id !== null) return type + ':id=' + id;
+        }
+        try {
+            specifier = value.toSpecifier();
+            if (typeof specifier === 'string' && specifier.length) return type + ':specifier=' + specifier;
+        } catch (unavailableSpecifier) {}
+        fail('MISSING_IDENTITY', 'Could not identify the InDesign object.', 'Не удалось определить объект InDesign.', type);
+    }
+
+    function collect(selection) {
+        ctx.ensureDocument();
+        var frames = [], seen = {}, textSeen = {}, scopeCount = 0;
+        var phase = tr('Finding equation frames', 'Поиск фреймов формул');
+
+        function pulse() {
+            if (scopeCount++ % 32 === 0) ctx.progress(phase, 0, 0, '');
+            return !ctx.cancelled();
+        }
+
+        function addFrame(candidate) {
+            if (kind(candidate) !== 'Rectangle') return;
+            var id = '$' + identity(candidate), owner;
+            if (!seen[id]) {
+                owner = documentOf(candidate);
+                if (!owner || !ctx.sameDocument(owner)) return;
+                seen[id] = true;
+                frames.push(candidate);
+            }
+        }
+
+        function addGraphic(graphic) {
+            var frame = optional(graphic, 'parent');
+            if (valid(frame) && kind(frame) === 'Rectangle') addFrame(concrete(frame));
+        }
+
+        function visit(collection, action) {
+            if (!collection) return;
+            for (var i = 0; i < collection.length && pulse(); i++) action(item(collection, i));
+        }
+
+        function visitText(owner) {
+            if (ctx.cancelled()) return;
+            // Text containers can be exposed as both a note/cell and its Text.
+            // The specifier distinguishes ranges which do not have their own ID.
+            var key = '$' + String(owner.toSpecifier());
+            if (textSeen[key]) return;
+            textSeen[key] = true;
+            var graphics = optional(owner, 'allGraphics');
+            visit(graphics, addGraphic);
+            if (!graphics || graphics.length === 0) {
+                visit(optional(owner, 'allPageItems'), function (pageItem) {
+                    addFrame(pageItem);
+                    if (kind(pageItem) === 'Group') visit(optional(pageItem, 'allGraphics'), addGraphic);
+                });
+            }
+            visit(optional(owner, 'tables'), function (table) {
+                visit(optional(table, 'cells'), visitText);
+            });
+            visit(optional(owner, 'footnotes'), visitText);
+            var ownerKind = kind(owner);
+            // .endnotes is a Story/Cell collection. An unsupported specifier
+            // can throw on .length after reading the property has succeeded.
+            if (ctx.hostVersion >= 13 && /^(Story|Cell)$/.test(ownerKind))
+                visit(optional(owner, 'endnotes'), visitText);
+            if (/^(Cell|Footnote|Endnote)$/.test(ownerKind)) {
+                var texts = optional(owner, 'texts');
+                if (texts && texts.length && pulse()) visitText(item(texts, 0));
+            }
+        }
+
+        function selectedRectangles(selectedItem) {
+            var type = kind(selectedItem);
+            if (type === 'Rectangle') {
+                addFrame(selectedItem);
+                return;
+            }
+            if (ctx.mathmlMode) {
+                if (/^(EPS|WMF|Image)$/.test(type)) {
+                    addGraphic(selectedItem);
+                    return;
+                }
+                if (type === 'InsertionPoint') return;
+                if (type === 'Row' || type === 'Column') {
+                    visit(optional(selectedItem, 'cells'), selectedRectangles);
+                    return;
+                }
+                if (type === 'Group') visit(optional(selectedItem, 'allGraphics'), addGraphic);
+            }
+            // Some ExtendScript host objects throw when an unsupported
+            // collection is queried, while others return undefined.
+            var rectangles, length;
+            try {
+                rectangles = selectedItem.rectangles;
+                length = rectangles ? rectangles.length : undefined;
+            } catch (scopeError) {
+                if (ctx.mathmlMode) return;
+                fail('READ_SELECTION', 'Could not read the rectangles collection of the selected object.',
+                    'Не удалось прочитать коллекцию прямоугольников выделенного объекта.', type + '\n' + String(scopeError));
+            }
+            if (typeof length !== 'number') {
+                if (ctx.mathmlMode) return;
+                fail('UNSUPPORTED_SELECTION', 'The selected object has no rectangles collection.',
+                    'У выделенного объекта нет коллекции прямоугольников.', type);
+            }
+            visit(rectangles, addFrame);
+        }
+
+        if (selection && selection.length) {
+            if (selection.length === 1 && kind(item(selection, 0)) === 'InsertionPoint') return frames;
+            visit(selection, selectedRectangles);
+        } else {
+            // The document aggregate includes placed graphics and nested groups.
+            // Story and master scopes supply overset and master-only occurrences.
+            visit(ctx.doc.allGraphics, addGraphic);
+            visit(ctx.doc.stories, visitText);
+            visit(ctx.doc.masterSpreads, function (spread) {
+                visit(optional(spread, 'allGraphics'), addGraphic);
+                visit(optional(spread, 'textFrames'), visitText);
+            });
+        }
+        return ctx.cancelled() ? [] : frames;
+    }
+
+    function currentGraphic(frame, checkedFrameKey) {
+        var graphics = frame.graphics;
+        if (graphics.length !== 1) return null;
+        var graphic = item(graphics, 0), parent = optional(graphic, 'parent');
+        if (!valid(parent) || kind(parent) !== 'Rectangle' ||
+                identity(parent) !== (checkedFrameKey || identity(frame))) return null;
+        return graphic;
+    }
+
+    function pathKey(path) {
+        var value = String(path);
+        return /windows/i.test(String($.os)) ? value.toLowerCase() : value;
+    }
+
+    function nativeFile(path) {
+        if (path instanceof File) return new File(path.fullName);
+        var value = String(path);
+        // Link.filePath and File.fsName are native paths. CS4 otherwise treats
+        // a literal percent escape in a native path as part of a URI.
+        var nativeWindows = File.fs === 'Windows' && /^(?:[A-Za-z]:(?:\\|\/)|\\\\)/.test(value);
+        return new File(nativeWindows || cs4 ? value.replace(/%/g, '%25') : value);
+    }
+
+    function extension(name) {
+        var match = /\.(eps|wmf|gif)$/i.exec(name);
+        return match ? match[1].toLowerCase() : '';
+    }
+
+    function readStat(file) {
+        if (!file.exists) fail('MISSING_SOURCE', 'The source file is unavailable.',
+            'Исходный файл недоступен.', file.fsName);
+        var date = optional(file, 'modified'), stamp = date ? date.getTime() : null;
+        return {size: Number(file.length), modified: typeof stamp === 'number' && isFinite(stamp) ? stamp : null};
+    }
+
+    function sourceChanged(row) {
+        fail('FILE_CHANGED', 'The source file changed or could not be rechecked during processing.',
+            'Исходный файл изменился или его не удалось перепроверить во время обработки.', row.linkPath);
+    }
+
+    function readBytes(file, size) {
+        if (!isFinite(size) || size <= 0 || size > byteSnapshotLimit) return null;
+        var opened = false, data = null;
+        try {
+            file.encoding = 'BINARY';
+            opened = file.open('r');
+            if (opened) {
+                file.encoding = 'BINARY';
+                // open() may have consumed a byte-order mark.
+                if (file.seek(0, 0)) {
+                    var bytes = file.read(size);
+                    if (!file.error && bytes.length === size && Number(file.length) === size) data = bytes;
+                }
+            }
+        } catch (ignoredRead) {
+            data = null;
+        } finally {
+            if (opened) {
+                try { if (!file.close()) data = null; }
+                catch (ignoredClose) { data = null; }
+            }
+        }
+        return data;
+    }
+
+    function verifySourceFile(row, metadataOnly, expectedBytes) {
+        var file = nativeFile(row.linkPath), stat = readStat(file);
+        if (row.stat.size !== stat.size || row.stat.modified !== stat.modified) sourceChanged(row);
+        if (metadataOnly) return;
+        if (typeof row.sourceBytes === 'string' && readBytes(file, stat.size) !== row.sourceBytes)
+            sourceChanged(row);
+        if (row.sourceDigest) {
+            var matches = typeof expectedBytes === 'string' && typeof ctx.fileMatches === 'function' ?
+                ctx.fileMatches(file, stat.size, expectedBytes) : ctx.fileDigest(file, stat.size) === row.sourceDigest;
+            if (!matches) sourceChanged(row);
+        }
+    }
+
+    function graphicalFormat(graphic) {
+        var type = kind(graphic);
+        if (type === 'EPS' || type === 'WMF') return type.toLowerCase();
+        return /\bGIF\b/i.test(String(optional(graphic, 'imageTypeName'))) ? 'gif' : '';
+    }
+
+    function snapshot(frame, label) {
+        ctx.ensureDocument();
+        frame = concrete(frame);
+        var owner = documentOf(frame);
+        if (kind(frame) !== 'Rectangle' || !owner || !ctx.sameDocument(owner)) return null;
+
+        var graphic = currentGraphic(frame);
+        if (!graphic) return null;
+        var link = optional(graphic, 'itemLink'), format = graphicalFormat(graphic);
+        if (!valid(link)) {
+            if (format) fail('NO_LINK', 'The equation graphic has no readable link.',
+                'Связь графики формулы недоступна.');
+            return null;
+        }
+
+        var name = String(link.name), historical = optional(link, 'filePath');
+        var path = historical ? nativeFile(historical).fsName : '';
+        var expectedFormat = extension(path) || extension(name) || format;
+        if (!expectedFormat) return null;
+        var embedded = link.status === LinkStatus.LINK_EMBEDDED;
+        var row = {
+            frame: frame, graphic: graphic, link: link, frameId: numericId(frame),
+            frameKey: identity(frame), graphicKey: identity(graphic), linkKey: identity(link),
+            linkName: name, originalParent: identity(frame.parent), embedded: embedded, label: String(label),
+            linkPath: path, source: embedded ? name + tr(' (embedded)', ' (встроено)') : (path || name),
+            extension: expectedFormat, stat: null, nativeRequestId: ''
+        };
+        row.frameMatches = function () {
+            return valid(row.frame) && identity(row.frame) === row.frameKey;
+        };
+        row.parentMatches = function () {
+            return valid(row.frame) && identity(row.frame.parent) === row.originalParent;
+        };
+        if (!embedded) {
+            if (!path || link.status !== LinkStatus.NORMAL)
+                fail('INACTIVE_LINK', 'The source link is missing or out of date.',
+                    'Исходная связь потеряна или неактуальна.', name);
+            row.stat = readStat(nativeFile(path));
+        }
+        return row;
+    }
+
+    function checkSource(row, metadataOnly, expectedBytes) {
+        ctx.ensureDocument();
+        var frame = row.frame, owner = documentOf(frame);
+        if (!row.frameMatches() ||
+                !owner || !ctx.sameDocument(owner) || !row.parentMatches() ||
+                String(frame.label) !== row.label) {
+            fail('FRAME_CHANGED', 'The original frame, its position, or its label changed.',
+                'Исходный фрейм, его положение или метка изменились.', row.source);
+        }
+        var graphic = currentGraphic(frame, ctx.mathmlMode ? row.frameKey : null);
+        var link = optional(graphic, 'itemLink');
+        if (!valid(graphic) || identity(graphic) !== row.graphicKey ||
+                !valid(link) || identity(link) !== row.linkKey || String(link.name) !== row.linkName ||
+                link.status !== (row.embedded ? LinkStatus.LINK_EMBEDDED : LinkStatus.NORMAL)) {
+            fail('LINK_CHANGED', 'The original graphic or link changed.',
+                'Исходная графика или связь изменилась.', row.source);
+        }
+        var historical = optional(link, 'filePath');
+        var currentPath = historical ? nativeFile(historical).fsName : '';
+        if (currentPath !== row.linkPath &&
+                (!currentPath || !row.linkPath || pathKey(currentPath) !== pathKey(row.linkPath))) {
+            fail('LINK_PATH_CHANGED', 'The original link path changed.',
+                'Путь исходной связи изменился.', row.source);
+        }
+        if (!row.embedded) verifySourceFile(row, metadataOnly, expectedBytes);
+        row.graphic = graphic;
+        row.link = link;
+        return row;
+    }
+
+    function newTemporaryFolder() {
+        if (!temporaryRoot) {
+            var token = String(ctx.requestId).replace(/[^a-z0-9_-]/ig, '_');
+            var root = new Folder(Folder.temp.fullName + '/MT-FormulaLabel-' + token);
+            if (root.exists || !root.create()) fail('TEMP_FOLDER', 'Cannot create the temporary extraction folder.',
+                'Не удалось создать временную папку извлечения.', root.fsName);
+            temporaryRoot = root;
+        }
+        var folder = new Folder(temporaryRoot.fullName + '/embedded-' + (temporaryFolders.length + 1));
+        if (folder.exists || !folder.create()) fail('TEMP_FOLDER', 'Cannot create the temporary extraction folder.',
+            'Не удалось создать временную папку извлечения.', folder.fsName);
+        var entry = {folder: folder, file: null};
+        temporaryFolders.push(entry);
+        return entry;
+    }
+
+    function privateFolder(folder) {
+        return !temporaryRoot.alias && !folder.alias &&
+            pathKey(folder.parent.fsName) === pathKey(temporaryRoot.fsName);
+    }
+
+    function recordExtraction(copy, temporary, entry, row) {
+        checkHidden(documentOf(copy), entry);
+        var graphic = currentGraphic(copy), link = optional(graphic, 'itemLink');
+        if (!valid(link) || link.status !== LinkStatus.NORMAL || !link.filePath)
+            fail('TEMP_LINK', 'Unembedding the duplicate produced no readable source.',
+                'Из копии не удалось извлечь файл формулы.', row.source);
+        var file = nativeFile(link.filePath);
+        if (!file.exists || file.alias || !privateFolder(temporary.folder) ||
+                pathKey(file.parent.fsName) !== pathKey(temporary.folder.fsName))
+            fail('TEMP_PATH', 'The extracted file is unavailable in the temporary folder.',
+                'Файл формулы недоступен во временной папке.', row.source);
+        temporary.file = file;
+    }
+
+    function removeExtraction(temporary) {
+        var file = temporary.file;
+        if (!file) return true;
+        if (!privateFolder(temporary.folder) || file.alias ||
+                pathKey(file.parent.fsName) !== pathKey(temporary.folder.fsName)) return false;
+        if (file.exists && !file.remove()) return false;
+        temporary.file = null;
+        return true;
+    }
+
+    function isHidden(document) {
+        return valid(document) && !document.saved && document.layoutWindows.length === 0;
+    }
+
+    function checkHidden(document, entry) {
+        if (!isHidden(document) || (cs4 ?
+                document.extractLabel(hiddenLabelKey) !== entry.token :
+                entry.id === null || ctx.documentId(document, true) !== entry.id))
+            fail('TEMP_DOCUMENT', 'The temporary document could not be safely identified.',
+                'Не удалось безопасно подтвердить временную публикацию.');
+    }
+
+    function closeHidden(entry) {
+        if (entry.closed) return;
+        if (valid(entry.document)) {
+            checkHidden(entry.document, entry);
+            entry.document.close(SaveOptions.NO);
+        }
+        entry.closed = true;
+    }
+
+    function createHidden() {
+        // If claiming the new document fails, its new, unique name still identifies
+        // the handle during this synchronous call (before any duplication or progress).
+        var previousNames = {}, i, name, entry, fresh = false;
+        for (i = 0; i < app.documents.length; i++)
+            previousNames['$' + String(item(app.documents, i).name).toLowerCase()] = true;
+        var hidden = app.documents.add(false), resolved;
+        entry = {document: hidden, id: null, token: ctx.requestId + '-' + hiddenDocuments.length, closed: false};
+        hiddenDocuments.push(entry);
+        try {
+            name = String(hidden.name).toLowerCase();
+            fresh = isHidden(hidden) && !previousNames['$' + name];
+            if (!fresh) fail('TEMP_DOCUMENT', 'InDesign did not return an identifiable new hidden document.',
+                'Не удалось подтвердить создание отдельной скрытой публикации.');
+            // Keep the original handle available to close if resolving it fails.
+            resolved = concrete(hidden);
+            if (!isHidden(resolved) || String(resolved.name).toLowerCase() !== name)
+                fail('TEMP_DOCUMENT', 'Resolving the temporary document returned a different document.',
+                    'При разрешении ссылки на временную публикацию получена другая публикация.');
+            hidden = resolved;
+            entry.document = hidden;
+            // CS4 needs no on-disk ID or event listener for an owned temporary document.
+            if (cs4) hidden.insertLabel(hiddenLabelKey, entry.token);
+            else entry.id = ctx.documentId(hidden, false);
+            checkHidden(hidden, entry);
+        } catch (error) {
+            error.mtFatal = true;
+            try {
+                if (fresh && isHidden(hidden) && String(hidden.name).toLowerCase() === name) {
+                    hidden.close(SaveOptions.NO);
+                    entry.closed = true;
+                }
+            } catch (closeError) { ctx.warn(null, String(closeError)); }
+            throw error;
+        }
+        return entry;
+    }
+
+    function unembedQuietly(link, folder) {
+        var preferences = app.scriptPreferences;
+        var previous = preferences.userInteractionLevel;
+        try {
+            preferences.userInteractionLevel = UserInteractionLevels.NEVER_INTERACT;
+            link.unembed(folder);
+        } finally {
+            try {
+                preferences.userInteractionLevel = previous;
+            } catch (restoreError) {
+                savedInteraction = {previous: previous};
+                var e = Error(tr('Could not restore the InDesign interaction level.',
+                    'Не удалось восстановить режим взаимодействия InDesign.') + '\n' + String(restoreError));
+                e.mtCode = 'RESTORE_INTERACTION';
+                e.mtEnglish = 'Could not restore the InDesign interaction level.\n' + String(restoreError);
+                e.mtFatal = true;
+                throw e;
+            }
+        }
+    }
+
+    function extractEmbedded(row) {
+        var temporary = newTemporaryFolder();
+        var entry = createHidden(), hidden = entry.document, failure = null;
+        try {
+            checkSource(row);
+            var copy = concrete(row.frame.duplicate(hidden.pages.item(0)));
+            checkHidden(documentOf(copy), entry);
+            var graphic = currentGraphic(copy), link = optional(graphic, 'itemLink');
+            if (!valid(link) || link.status !== LinkStatus.LINK_EMBEDDED)
+                fail('TEMP_LINK', 'The duplicate lost its embedded link.',
+                    'Копия потеряла встроенную связь.', row.source);
+            try { unembedQuietly(link, temporary.folder); }
+            catch (unembedError) {
+                // A native operation may write and relink before reporting an
+                // error. Record its actual output if the hidden copy proves it.
+                try { recordExtraction(copy, temporary, entry, row); }
+                catch (unknownOutput) {}
+                throw unembedError;
+            }
+            recordExtraction(copy, temporary, entry, row);
+        } catch (extractionError) {
+            failure = extractionError;
+        }
+        try { closeHidden(entry); }
+        catch (closeError) {
+            closeError.mtFatal = true;
+            if (failure) failure.mtFatal = true;
+            if (!failure) failure = closeError;
+            else ctx.warn(row, String(closeError));
+        }
+        if (failure) throw failure;
+        return temporary;
+    }
+
+    function hasUnsupportedCharacter(latex) {
+        // CS4 incorrectly matches some classes starting with a NUL range.
+        for (var i = 0; i < latex.length; i++) {
+            var code = latex.charCodeAt(i);
+            if (code === 0xFFFC || (code < 32 && code !== 9 && code !== 10 && code !== 13)) return true;
+        }
+        return false;
+    }
+
+    function isDiagnosticIndex(value, minimum) {
+        return typeof value === 'number' && isFinite(value) && value >= minimum && Math.floor(value) === value;
+    }
+
+    function validateReply(report, row) {
+        if (!report || typeof report.ok !== 'boolean' || typeof report.requestId !== 'string' || !/\S/.test(report.requestId))
+            fail('PROTOCOL', 'Invalid MathType to LaTeX response.', 'Некорректный ответ MathType → LaTeX.');
+        row.nativeRequestId = report.requestId;
+        if (!report.ok) {
+            if (!report.error || typeof report.error.code !== 'string' || typeof report.error.message !== 'string')
+                fail('PROTOCOL', 'Invalid MathType extraction error.', 'Некорректная ошибка извлечения формулы.');
+            if (report.error.code === 'MTEF_NOT_FOUND') return null;
+            var position = report.errorSourcePosition > 0 ? ' sourcePosition=' + report.errorSourcePosition : '';
+            if (typeof report.errorByteOffset === 'number' && report.errorByteOffset >= 0)
+                position += ' byteOffset=' + report.errorByteOffset;
+            fail(report.error.code, 'MTFileTools could not read the original equation.',
+                'MTFileTools не смог прочитать исходную формулу.',
+                '[' + report.error.code + '] ' + report.error.message + position);
+        }
+        var diagnostics = report.diagnostics, i;
+        if (Object.prototype.toString.call(diagnostics) !== '[object Array]')
+            fail('PROTOCOL', 'Invalid conversion diagnostics.', 'Некорректная диагностика преобразования.');
+        for (i = 0; i < diagnostics.length; i++) {
+            var diagnostic = diagnostics[i];
+            if (!diagnostic || (diagnostic.severity !== 'simplification' && diagnostic.severity !== 'loss') ||
+                    typeof diagnostic.code !== 'string' || !/\S/.test(diagnostic.code) ||
+                    typeof diagnostic.encountered !== 'string' || typeof diagnostic.action !== 'string' ||
+                    typeof diagnostic.lost !== 'string' ||
+                    !isDiagnosticIndex(diagnostic.sourcePosition, 0) || !isDiagnosticIndex(diagnostic.byteOffset, -1))
+                fail('PROTOCOL', 'Invalid conversion diagnostics.', 'Некорректная диагностика преобразования.');
+            if (diagnostic.severity === 'loss')
+                fail('LATEX_LOSS', 'The original equation cannot be read without content loss.',
+                    'Исходная формула читается с потерей содержимого.',
+                    diagnostic.code + ' ' + (diagnostic.encountered || '') + ' ' + (diagnostic.lost || ''));
+        }
+        if ((report.status === 'exact' && diagnostics.length) ||
+                (report.status === 'simplified' && !diagnostics.length))
+            fail('PROTOCOL', 'The extraction status and diagnostics disagree.',
+                'Статус извлечения не соответствует диагностике.');
+        if (report.extension !== row.extension || report.mtefVersion !== 5 ||
+                report.canonicalCycleVerified !== true ||
+                (report.status !== 'exact' && report.status !== 'simplified') ||
+                typeof report.latex !== 'string' || !/\S/.test(report.latex) ||
+                hasUnsupportedCharacter(report.latex)) {
+            fail('INVALID_LATEX', 'The original equation did not yield verified LaTeX.',
+                'Для исходной формулы не удалось получить проверенный LaTeX.', report.requestId);
+        }
+        return {latex: report.latex, diagnostics: diagnostics, requestId: report.requestId};
+    }
+
+    function replyDigest(report) {
+        if (typeof report.sourceSha256 !== 'string' || report.sourceSha256.length !== 64 ||
+                !/^[a-f0-9]{64}$/i.test(report.sourceSha256)) {
+            var error = Error(tr('Update MTFileTools to a version that identifies the original equation for profile transfer.',
+                'Обновите MTFileTools до версии, которая подтверждает исходную формулу для переноса профиля.'));
+            error.mtEnglish = 'MTFileTools did not return the original equation fingerprint.';
+            error.mtCode = 'SOURCE_PROFILE_UNSUPPORTED';
+            error.mtBatchFailure = true;
+            throw error;
+        }
+        return report.sourceSha256.toLowerCase();
+    }
+
+    function remember(key, signature, result) {
+        var estimated = 256 + (key.length + signature.length) * 2, d, i;
+        if (result) {
+            estimated += result.latex.length * 2;
+            for (i = 0; i < result.diagnostics.length; i++) {
+                d = result.diagnostics[i];
+                estimated += 256 + 2 * (String(d.code || '').length + String(d.encountered || '').length +
+                    String(d.action || '').length + String(d.lost || '').length);
+            }
+        }
+        if (estimated > cacheLimit) return;
+        if (cache[key]) {
+            cacheBytes -= cache[key].size;
+            cacheEntries--;
+        }
+        if (cacheEntries >= 128 || cacheBytes + estimated > cacheLimit) {
+            cache = {};
+            cacheEntries = 0;
+            cacheBytes = 0;
+        }
+        cache[key] = {signature: signature, result: result, size: estimated};
+        cacheEntries++;
+        cacheBytes += estimated;
+    }
+
+    function readReport(file) {
+        var reports = ctx.fileTools().mathTypeToLatexFiles([file], ctx.importMode);
+        if (!reports || reports.length !== 1)
+            fail('PROTOCOL', 'The response count does not match the request.', 'Число ответов не совпадает с запросом.');
+        return reports[0];
+    }
+
+    function extractForImport(row, file, stat, key, temporary) {
+        var cached = key && cache[key], result, digest, report;
+        if (cached) digest = ctx.fileDigest(file, stat.size);
+        if (cached && cached.signature === digest) result = cached.result;
+        else {
+            report = readReport(file);
+            result = validateReply(report, row); // A null result is MTEF_NOT_FOUND.
+            var serverDigest = replyDigest(report);
+            // Compare after the request so a change made while the server read its
+            // own snapshot is caught even when size and modification time agree.
+            digest = ctx.fileDigest(file, stat.size);
+            if (digest !== serverDigest)
+                fail('SOURCE_DIGEST_MISMATCH',
+                    'The source file changed or could not be rechecked. InDesign and MTFileTools read different bytes.',
+                    'Исходный файл изменился или его не удалось перепроверить. InDesign и MTFileTools прочитали разные данные.',
+                    file.fsName);
+            checkSource(row, true);
+            if (key) remember(key, digest, result);
+        }
+        if (result) {
+            row.profileFile = file;
+            row.profileSha256 = digest;
+            if (temporary) {
+                temporary.size = stat.size;
+                temporary.sha256 = digest;
+                row.profileExtraction = temporary;
+            } else row.sourceDigest = digest;
+        }
+        return result;
+    }
+
+    function extractForExport(row, file, stat, key) {
+        var bytes = null, cached, result;
+        if (key) {
+            if (retainedSourceBytes + stat.size * 2 <= cacheLimit) bytes = readBytes(file, stat.size);
+            if (bytes === null) row.sourceDigest = ctx.fileDigest(file, stat.size);
+            else cached = cache[key];
+        }
+        if (cached && cached.signature === bytes) result = cached.result;
+        else {
+            result = validateReply(readReport(file), row);
+            checkSource(row);
+            if (bytes !== null) {
+                if (readBytes(nativeFile(row.linkPath), stat.size) !== bytes) sourceChanged(row);
+                remember(key, bytes, result);
+            }
+        }
+        if (result && row.label !== result.latex && bytes !== null &&
+                retainedSourceBytes + bytes.length * 2 <= cacheLimit) {
+            row.sourceBytes = bytes;
+            retainedSourceBytes += bytes.length * 2;
+        }
+        return result;
+    }
+
+    function extractLatex(row) {
+        checkSource(row, ctx.importMode);
+        var result, key, file, stat, temporary;
+        try {
+            if (row.embedded) {
+                temporary = extractEmbedded(row);
+                file = temporary.file;
+                if (ctx.importMode) stat = readStat(file);
+            } else {
+                file = nativeFile(row.linkPath);
+                stat = row.stat;
+                key = '$' + pathKey(row.linkPath) + '|' + row.extension + '|' + stat.size + '|' + stat.modified;
+            }
+            if (stat && stat.size > ctx.roundTripFileLimit)
+                fail('FILE_TOO_LARGE', 'Source file exceeds the MTFileTools input limit.',
+                    'Исходный файл превышает лимит MTFileTools.', file.fsName);
+            result = ctx.importMode ? extractForImport(row, file, stat, key, temporary) : extractForExport(row, file, stat, key);
+        } finally {
+            // The hidden copy was closed before asking MTFileTools to read.
+            if (temporary && !row.profileExtraction) {
+                try { removeExtraction(temporary); }
+                catch (ignoredEarlyCleanup) {}
+            }
+        }
+        if (!result) return null;
+        row.nativeRequestId = result.requestId;
+        row.sourceDiagnostics = result.diagnostics;
+        return result.latex;
+    }
+
+    function reportDiagnostics(row, matches) {
+        var diagnostics = row.sourceDiagnostics, hasProfileNotice = false;
+        delete row.sourceDiagnostics;
+        for (var i = 0; i < diagnostics.length; i++) {
+            var d = diagnostics[i];
+            if (matches && (d.code === 'mtef.equation-sizes' || d.code === 'mtef.equation-spacing')) {
+                hasProfileNotice = true;
+                continue;
+            }
+            var detail = '[' + d.code + '] ' + d.encountered + (d.action ? ' | ' + d.action : '') +
+                (d.lost ? ' | ' + d.lost : '') +
+                (d.sourcePosition > 0 ? ' | sourcePosition=' + d.sourcePosition : '') +
+                (d.byteOffset >= 0 ? ' | byteOffset=' + d.byteOffset : '');
+            ctx.warn(row, tr('The extracted LaTeX includes a simplification.',
+                'При извлечении LaTeX применено упрощение.') + ' ' + detail,
+                'The extracted LaTeX includes a simplification. ' + detail + ' | Source requestId=' + row.nativeRequestId);
+        }
+        if (hasProfileNotice) matchingProfiles++;
+    }
+
+    function extractMathML(row) {
+        checkSource(row, true);
+        var temporary = null, file, stat, digest, result, chunks = [];
+        try {
+            if (row.embedded) {
+                temporary = extractEmbedded(row);
+                file = temporary.file;
+                stat = readStat(file);
+            } else {
+                file = nativeFile(row.linkPath);
+                stat = row.stat;
+            }
+            if (stat.size > ctx.roundTripFileLimit)
+                fail('FILE_TOO_LARGE', 'Source file exceeds the MTFileTools input limit.',
+                    'Исходный файл превышает лимит MTFileTools.', file.fsName);
+            // The extraction and the profile fingerprint use one binary snapshot.
+            // A second independent read could otherwise describe different bytes.
+            digest = ctx.fileDigest(file, stat.size, function (chunk) { chunks.push(chunk); });
+            var bytes = chunks.join('');
+            chunks = [];
+            var reusable = !temporary && bytes.length <= byteSnapshotLimit;
+            var cacheHit = reusable && lastMathML && lastMathML.format === row.extension && lastMathML.bytes === bytes;
+            result = cacheHit ? lastMathML.result : ctx.mathmlCore.extract(bytes, row.extension);
+            if (!reusable) bytes = null;
+            if (!result) {
+                checkSource(row, true);
+                return null;
+            }
+            if (typeof result.mathml !== 'string' || !/\S/.test(result.mathml))
+                fail('INVALID_MATHML', 'The original equation did not yield MathML.',
+                    'Не удалось получить MathML исходной формулы.', row.source);
+            row.profileFile = file;
+            row.profileSha256 = digest;
+            if (temporary) {
+                temporary.size = stat.size;
+                temporary.sha256 = digest;
+                row.profileExtraction = temporary;
+            } else row.sourceDigest = digest;
+            // Reopen the live source after parsing. Its small snapshots can be compared
+            // directly. The renderer and later placement guards still use the digest.
+            checkSource(row, false, bytes);
+            if (reusable && !cacheHit) lastMathML = {bytes: bytes, format: row.extension, result: result};
+            return result.mathml;
+        } finally {
+            chunks = [];
+            if (temporary && !row.profileExtraction) {
+                try { removeExtraction(temporary); }
+                catch (ignoredMathMLCleanup) {} // Retried during normal cleanup.
+            }
+        }
+    }
+
+    function releaseProfile(row) {
+        if (row.profileExtraction) {
+            if (row.prepared) row.profileExtraction.row = row;
+            else {
+                try { removeExtraction(row.profileExtraction); }
+                catch (ignoredEarlyCleanup) {} // Retried during normal cleanup.
+            }
+            delete row.profileExtraction;
+        }
+        delete row.profileFile;
+        delete row.profileSha256;
+    }
+
+    function release(row) {
+        if (row && typeof row.sourceBytes === 'string') {
+            retainedSourceBytes -= row.sourceBytes.length * 2;
+            delete row.sourceBytes;
+        }
+    }
+
+    function cleanup() {
+        lastMathML = null;
+        var i, retained = false, preserved = false;
+        if (matchingProfiles) {
+            var en = 'Equation profile notices for formulas with matching labels: ' + matchingProfiles;
+            var ru = 'Формул с совпадающими метками и замечаниями о профиле: ' + matchingProfiles;
+            ctx.warn(null, tr(en, ru), en);
+        }
+        if (savedInteraction) {
+            try {
+                app.scriptPreferences.userInteractionLevel = savedInteraction.previous;
+                savedInteraction = null;
+            } catch (restoreError) { ctx.warn(null, String(restoreError)); }
+        }
+        for (i = 0; i < hiddenDocuments.length; i++) {
+            try { closeHidden(hiddenDocuments[i]); }
+            catch (closeError) {
+                retained = true;
+                ctx.warn(null, String(closeError));
+            }
+        }
+        if (!temporaryRoot) return;
+        if (!retained && temporaryRoot.alias) retained = true;
+        if (!retained) {
+            for (i = 0; i < temporaryFolders.length; i++) {
+                var temporary = temporaryFolders[i], folder = temporary.folder;
+                try {
+                    if (temporary.row && temporary.row.retainOriginal) {
+                        var original = temporary.file;
+                        preserved = true;
+                        if (!folder.exists || !original || !original.exists || original.alias || !privateFolder(folder) ||
+                                pathKey(original.parent.fsName) !== pathKey(folder.fsName)) {
+                            ctx.warn(temporary.row, tr('The extracted original formula is unavailable for recovery.',
+                                'Извлечённая исходная формула недоступна для восстановления.'),
+                                'The extracted original formula is unavailable for recovery.');
+                            continue;
+                        }
+                        var verified = false;
+                        try { verified = ctx.fileDigest(original, temporary.size) === temporary.sha256; }
+                        catch (fileCheckError) {} // Keep the candidate when the bytes cannot be confirmed.
+                        var english = verified ? 'Original formula saved for recovery: ' :
+                            'Could not verify the retained copy of the original formula: ';
+                        var russian = verified ? 'Исходная формула сохранена для восстановления: ' :
+                            'Не удалось подтвердить содержимое сохранённой копии исходной формулы: ';
+                        ctx.warn(temporary.row, tr(english, russian) + original.fsName, english + original.fsName);
+                        continue;
+                    }
+                    if (!folder.exists) continue;
+                    if (!privateFolder(folder) || !removeExtraction(temporary)) {
+                        retained = true;
+                        continue;
+                    }
+                    // Folder.remove() only succeeds on an empty folder.
+                    // Never enumerate and remove unconfirmed children.
+                    if (!folder.remove()) retained = true;
+                } catch (fileError) {
+                    retained = true;
+                    ctx.warn(null, String(fileError));
+                }
+            }
+            try {
+                if (!preserved && temporaryRoot.exists &&
+                        (temporaryRoot.alias || !temporaryRoot.remove())) retained = true;
+            } catch (rootError) {
+                retained = true;
+                ctx.warn(null, String(rootError));
+            }
+        }
+        if (retained) ctx.warn(null, tr('Temporary extraction files were retained.',
+            'Временные файлы извлечения сохранены.') + ' ' + temporaryRoot.fsName,
+            'Temporary extraction files were retained. ' + temporaryRoot.fsName);
+    }
+
+    return {collect: collect, snapshot: snapshot, extractLatex: extractLatex, extractMathML: extractMathML,
+        reportDiagnostics: reportDiagnostics,
+        checkSource: checkSource, releaseProfile: releaseProfile, release: release, cleanup: cleanup};
+}

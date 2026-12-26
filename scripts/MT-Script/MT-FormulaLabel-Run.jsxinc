@@ -1,0 +1,586 @@
+﻿/* Shared entry for the Script Label commands. ExtendScript ES3. */
+function MTFormulaLabelRun(importMode, scriptFile, sourceKind) {
+    var title = File.decode(scriptFile.name).replace(/\.jsx$/i, '');
+    var mathmlMode = sourceKind === 'mathml', mathmlComparator = null;
+    var requestId = String(new Date().getTime()) + '-' + String(Math.floor(Math.random() * 2147483647));
+    var hostVersion = parseFloat(app.version);
+    var cs4 = hostVersion >= 6 && hostVersion < 7;
+    var roundTripFileLimit = 16 * 1024 * 1024; // MTFT_MAX_FILE
+    var scriptFolder = scriptFile.parent;
+    var doc = null, docId = null, legacy = null, source = null, adapter = null;
+    var settings = null, progress = null, stopped = false;
+    var journal = MTFormulaLabelJournal(scriptFile, requestId);
+    var started = new Date().getTime();
+    var entries = [], ready = [];
+    var counts = {checked: 0, formulas: 0, changed: 0, partial: 0, empty: 0,
+        same: 0, other: 0, errors: 0, readErrors: 0, conversionErrors: 0, serviceErrors: 0, renders: 0};
+    var ru = false, gateRequestFile = null, gateChecked = false;
+    var ctx = {importMode: importMode, hostVersion: hostVersion, requestId: requestId,
+        scriptFile: scriptFile, scriptFolder: scriptFolder, tr: tr, ensureDocument: ensureDocument,
+        sameDocument: sameDocument, documentId: documentId, fileTools: fileTools,
+        setLanguage: setLanguage, fileDigest: fileDigest, roundTripFileLimit: roundTripFileLimit,
+        progress: update, cancelled: cancelled, cancel: cancel, warn: warn, error: placementError,
+        success: success};
+    if (mathmlMode) {
+        ctx.mathmlMode = true;
+        ctx.title = title;
+        if (typeof MTFormulaLabelFileMatches === 'function') ctx.fileMatches = fileMatches;
+    }
+
+    function tr(english, russian) { return ru ? russian : english; }
+
+    function setLanguage(language) { ru = language === 'Russian'; }
+
+    function localError(english, russian) {
+        var error = Error(tr(english, russian));
+        error.mtEnglish = english;
+        return error;
+    }
+
+    function fileVerificationError(cause) {
+        var detail = '\n' + String(cause && cause.message ? cause.message : cause);
+        var error = localError('Cannot verify the file contents.' + detail,
+            'Не удалось проверить содержимое файла.' + detail);
+        error.mtCode = 'FILE_DIGEST';
+        return error;
+    }
+
+    function fileDigest(file, size, consumeChunk) {
+        try { return MTFormulaLabelFileDigest(file, size, consumeChunk); }
+        catch (cause) { throw fileVerificationError(cause); }
+    }
+
+    function fileMatches(file, size, expectedBytes) {
+        try { return MTFormulaLabelFileMatches(file, size, expectedBytes); }
+        catch (cause) { throw fileVerificationError(cause); }
+    }
+
+    function optional(object, key) {
+        try { return object ? object[key] : undefined; }
+        catch (ignored) { return undefined; }
+    }
+
+    function materialize(object) {
+        if (!object || object.isValid === false) throw Error('Invalid InDesign object.');
+        if (!object.getElements) return object;
+        var objects = object.getElements();
+        if (objects.length !== 1 || objects[0].isValid === false) throw Error('Ambiguous InDesign object.');
+        return objects[0];
+    }
+
+    function numericId(object) {
+        try {
+            var value = object.id;
+            if (value !== undefined && value !== null) {
+                value = Number(value);
+                if (isFinite(value)) return value;
+            }
+        } catch (unavailableId) {}
+        return null;
+    }
+
+    function documentId(candidate, onlyExisting) {
+        if (cs4) {
+            if (!candidate || candidate.isValid === false) return null;
+            return legacy.documentId(candidate, onlyExisting);
+        }
+        try {
+            if (!candidate || candidate.isValid === false) return null;
+            var id = numericId(candidate), specifier;
+            if (id !== null) return 'id:' + String(id);
+            specifier = materialize(candidate).toSpecifier();
+            if (typeof specifier === 'string' && specifier.length) return 'specifier:' + specifier;
+        } catch (unavailableDocument) {}
+        return null;
+    }
+
+    function sameDocument(candidate) {
+        return docId !== null && documentId(candidate, true) === docId;
+    }
+
+    function ensureDocument() {
+        if (sameDocument(doc)) return;
+        var error = localError('The original publication has been closed or can no longer be identified.',
+            'Исходная публикация закрыта или её экземпляр больше нельзя однозначно определить.');
+        error.mtFatal = true;
+        throw error;
+    }
+
+    function fileTools() {
+        if (!adapter) {
+            try {
+                var helper = new File(scriptFolder.fullName + '/MT-FileTools.jsxinc');
+                if (!helper.exists) throw Error('Missing MT-FileTools.jsxinc: ' + helper.fsName);
+                var factory = $.evalFile(helper);
+                if (!factory || typeof factory.createAdapter !== 'function') throw Error('Invalid MT-FileTools.jsxinc.');
+                var candidate = factory.createAdapter(scriptFile.fullName, doc, ctx.settings.myLanguage);
+                if (mathmlMode) {
+                    if (!candidate || typeof candidate.mathMLToMathTypeFile !== 'function')
+                        throw localError('Update MT-FileTools.jsxinc to a version with MathML conversion.',
+                            'Обновите MT-FileTools.jsxinc до версии с преобразованием MathML.');
+                } else if (!candidate || typeof candidate.mathTypeToLatexFiles !== 'function' ||
+                    (importMode && typeof candidate.latexToMathTypeFile !== 'function'))
+                    throw localError('Update MT-FileTools.jsxinc to a version with LaTeX conversion.',
+                        'Обновите MT-FileTools.jsxinc до версии с преобразованием LaTeX.');
+                adapter = candidate;
+            } catch (error) {
+                error.mtBatchFailure = true;
+                throw error;
+            }
+        }
+        return adapter;
+    }
+
+    function update(phase, done, total, path, force) {
+        if (progress) progress.update(phase, done, total, path, force === true);
+        return !cancelled();
+    }
+
+    function cancelled() { return stopped || Boolean(progress && progress.cancelled()); }
+    function cancel() { stopped = true; if (progress) progress.requestCancel(); }
+
+    function rowName(row) {
+        if (!row) return '';
+        var id = row.frameId;
+        var name = (row.embedded ? row.linkName : row.linkPath) || row.source || row.linkName || '';
+        return (id === null || id === undefined ? '' : 'Rectangle.id=' + id) +
+            (name ? (id === null || id === undefined ? '' : ' | ') + name : '');
+    }
+
+    function note(row, label, message) {
+        entries.push({name: label + (rowName(row) ? ' | ' + rowName(row) : ''), detail: String(message || '')});
+    }
+
+    function warn(row, message, english) {
+        note(row, tr('Warning', 'Предупреждение'), message);
+        journal.write('WARN', 'FORMULA_WARNING', rowName(row), english || message);
+    }
+
+    function issue(row, action, message, english) {
+        counts.errors++;
+        note(row, tr('Error', 'Ошибка'), message);
+        var detail = english || message;
+        if (row && row.nativeRequestId) detail += ' | Source requestId=' + row.nativeRequestId;
+        if (row && row.render && row.render.requestId) detail += ' | Render requestId=' + row.render.requestId;
+        journal.write('ERROR', action, rowName(row), detail);
+    }
+
+    function placementError(row, message, english) { issue(row, 'PLACE_OR_LAYOUT_FAILED', message, english); }
+
+    function cause(error, journalText) {
+        var code = error && (error.mtftCode || error.mtCode);
+        var message = error && ((journalText ? error.mtEnglish : error.mtUiMessage) || error.message) || String(error);
+        return (code && String(message).indexOf(String(code)) < 0 ? '[' + code + '] ' : '') + message;
+    }
+
+    function batchFailure(error) {
+        if (!error) return false;
+        var code = error.mtftCode || error.mtCode;
+        if (mathmlMode && (code === 'MATHTYPE_DLL' || code === 'NATIVE_EQUATION_UNCONFIRMED' ||
+                (/^(?:MATHML_RENDER_ERROR|MATHML_OLE_ERROR)$/.test(code) &&
+                /^MTFileTools \[(?:MATHML_RENDER_ERROR|MATHML_OLE_ERROR)\]: stage=MATHTYPE_CONNECT;/.test(error.message))))
+            return true;
+        if (error.mtBatchFailure === true ||
+            /^(?:CONNECT|START_FAILED|CONFIG_[A-Z_]+|SERVER_STATE|SERVER_BUSY|SERVER_STOPPING|LICENSE_PENDING|SERVICE_DISABLED|CLIENT_SESSION|UNKNOWN_OPERATION|WRITE|TIMEOUT|DISCONNECTED|MATHTYPE_BUSY|MATHTYPE_CONFIG|MATHTYPE_NOT_FOUND|MATHTYPE_PATH|MATHTYPE_PREFERENCES|PREFERENCES_NOT_FOUND|SOURCE_PROFILE_UNCONFIRMED|OUTPUT_DIGEST_UNCONFIRMED)$/.test(code))
+            return true;
+        // The native renderer includes the exact stage before the cause for these codes.
+        return /^(?:MATHTYPE_ERROR|LATEX_RENDER_ERROR)$/.test(error.mtftCode) &&
+            /^MTFileTools \[(?:MATHTYPE_ERROR|LATEX_RENDER_ERROR)\]: stage=MATHTYPE_(?:CONNECT|PREFERENCES);/.test(error.message);
+    }
+
+    function labelRejected(error) {
+        if (mathmlMode) {
+            var code = error && (error.mtftCode || error.mtCode);
+            return /^(?:INVALID_MATHML|MATHML_SYNTAX|MATHML_UNSUPPORTED|MATHML_RESOURCE_LIMIT|INVALID_UNICODE|INVALID_REQUEST|UTF8)$/.test(code);
+        }
+        return error && /^(?:LATEX_SYNTAX|LATEX_UNSUPPORTED|LATEX_RESOURCE_LIMIT|INVALID_UNICODE|INVALID_REQUEST|UTF8)$/.test(error.mtftCode);
+    }
+
+    function success(row) {
+        row.applied = true;
+        counts.changed++;
+        if (row.render) {
+            if (mathmlMode) {
+                var mathmlDiagnostics = row.render.diagnostics || [], mathmlDetails = [], md;
+                for (md = 0; md < mathmlDiagnostics.length; md++) {
+                    var mathmlDiagnostic = mathmlDiagnostics[md];
+                    mathmlDetails.push('[' + mathmlDiagnostic.code + '] ' + mathmlDiagnostic.message);
+                }
+                if (mathmlDetails.length) {
+                    var mathmlTail = '\n' + mathmlDetails.join('\n');
+                    warn(row, tr('MathML conversion diagnostics.', 'Диагностика преобразования MathML.') + mathmlTail,
+                        'MathML conversion diagnostics.' + mathmlTail);
+                }
+            } else {
+            var partial = row.render.status === 'partial';
+            if (partial) counts.partial++;
+            var diagnostics = row.render.diagnostics || [], details = [], i, item;
+            for (i = 0; i < diagnostics.length; i++) {
+                item = diagnostics[i];
+                details.push(item.severity + ' [' + item.code + '] ' +
+                    (item.encountered || '') + (item.action ? ' | ' + item.action : '') +
+                    (item.lost ? ' | ' + item.lost : '') +
+                    (typeof item.sourcePosition === 'number' && item.sourcePosition > 0 ?
+                        ' | sourcePosition=' + item.sourcePosition : ''));
+            }
+            var tail = details.length ? '\n' + details.join('\n') : '';
+            if (partial) {
+                warn(row, tr('The formula was replaced with a partially converted result.',
+                    'Формула заменена частично преобразованным результатом.') + tail, 'Applied partial conversion' + tail);
+            } else if (details.length || row.render.status === 'simplified') {
+                warn(row, tr('The formula was replaced with a simplified conversion result.',
+                    'Формула заменена с упрощением при преобразовании.') + tail, 'Applied simplified conversion' + tail);
+            }
+            }
+        }
+        var logDetails = [];
+        if (row.nativeRequestId) logDetails.push('Source requestId=' + row.nativeRequestId);
+        if (row.render) logDetails.push(row.render.status + ' | Render requestId=' + row.render.requestId);
+        journal.write('OK', importMode ? 'REPLACED' : 'LABEL_WRITTEN', rowName(row), logDetails.join(' | '));
+    }
+
+    function requireGateProfile(allowUnconfigured) {
+        var english = '', localized = '';
+        try {
+            MTRequireGateProfile(scriptFile, app.version, function (en, russian) {
+                english = en;
+                localized = tr(en, russian);
+                return localized;
+            }, allowUnconfigured);
+        } catch (error) {
+            if (localized && String(error.message).indexOf(localized) === 0)
+                error.mtEnglish = english + String(error.message).substring(localized.length);
+            error.mtBatchFailure = true;
+            throw error;
+        }
+    }
+
+    function checkGate() {
+        if (!gateChecked) {
+            requireGateProfile(false);
+            gateRequestFile = new File(scriptFolder.fullName + '/MTGateCC/MTGate.ini');
+            gateChecked = true;
+        }
+        var lock = new Folder(scriptFolder.fullName + '/MTGateCC/MTGate.lock');
+        if (lock.exists) {
+            var error = localError('Finish the pending MathType operation first.',
+                'Сначала завершите уже начатую операцию MathType.');
+            error.mtBatchFailure = true;
+            throw error;
+        }
+    }
+
+    function exportLabel(row, latex) {
+        if (row.label === latex) { counts.same++; return; }
+        var undoName = title + ' [' + requestId + ':' + row.frameId + ']';
+        var attempted = false;
+        try {
+            app.doScript(function () {
+                source.checkSource(row);
+                attempted = true;
+                row.frame.label = latex;
+                if (String(row.frame.label) !== latex) throw Error('InDesign did not preserve the complete LaTeX label.');
+                ensureDocument();
+            }, ScriptLanguage.JAVASCRIPT, [], UndoModes.ENTIRE_SCRIPT, undoName);
+        } catch (error) {
+            if (attempted) {
+                try {
+                    ensureDocument();
+                    if (String(row.frame.label) !== row.label) {
+                        if (doc.undoName !== undoName) throw Error('Unexpected InDesign Undo step.');
+                        doc.undo();
+                    }
+                    source.checkSource(row);
+                } catch (rollbackError) {
+                    var fatal = Error(cause(error) + '\n' + cause(rollbackError));
+                    fatal.mtFatal = true;
+                    throw fatal;
+                }
+            }
+            throw error;
+        }
+        success(row);
+    }
+
+    function prepareImport(row, matches, index, total, normalizedLabel) {
+        if (matches) { counts.same++; return; }
+        checkGate();
+        row.output = mathmlMode ? settings.allocateForSource(row) : settings.allocate();
+        if (!row.output) { cancel(); return; }
+        if (!update(tr('Converting the edited label', 'Преобразование метки'), index, total,
+                row.output.fsName)) return;
+        // MTFileTools checks the input digest when opening the file for render.
+        source.checkSource(row, true);
+        checkGate();
+        var options = {format: mathmlMode ? row.extension : String(ctx.settings.myEPS_WMF).replace(/^\./, '').toLowerCase(),
+            sourcePath: row.profileFile, sourceSha256: row.profileSha256,
+            gateRequestFile: gateRequestFile};
+        var generated = false, stopBatch = false;
+        try {
+            counts.renders++;
+            row.render = mathmlMode ? fileTools().mathMLToMathTypeFile(row.label, row.output, options) :
+                fileTools().latexToMathTypeFile(row.label, row.output, options);
+            generated = row.render && row.render.saved === true;
+            var written = new File(row.output.fullName);
+            if (!generated || !written.exists || written.length !== row.render.bytes) {
+                var verificationError = localError('The saved equation could not be verified.',
+                    'Не удалось подтвердить сохранённый файл формулы.');
+                verificationError.mtCode = 'RENDER_NOT_VERIFIED';
+                throw verificationError;
+            }
+            if (mathmlMode && (row.render.nativeMTEFVerified !== true || row.render.nativeEquationMatched !== true)) {
+                var nativeError = localError('MTFileTools did not confirm the exported native equation. Update MTFileTools.',
+                    'MTFileTools не подтвердил нативные данные экспортированной формулы. Обновите MTFileTools.');
+                nativeError.mtCode = 'NATIVE_EQUATION_UNCONFIRMED';
+                throw nativeError;
+            }
+            if (row.render.bytes > roundTripFileLimit) {
+                var sizeError = localError(
+                    'The saved equation exceeds the 16 MiB limit for reading it back with MTFileTools.',
+                    'Сохранённая формула превышает ограничение MTFileTools на обратное чтение в 16 МиБ.');
+                sizeError.mtCode = 'RENDER_TOO_LARGE_FOR_READBACK';
+                throw sizeError;
+            }
+            row.outputDigest = row.render.outputSha256.toLowerCase();
+            var outputChunks = mathmlMode ? [] : null;
+            var writtenDigest = mathmlMode ?
+                fileDigest(written, row.render.bytes, function (chunk) { outputChunks.push(chunk); }) :
+                fileDigest(written, row.render.bytes);
+            if (writtenDigest !== row.outputDigest) {
+                var digestError = localError('The output formula differs from the file verified by MTFileTools.',
+                    'Выходная формула отличается от файла, проверенного MTFileTools.');
+                digestError.mtCode = 'OUTPUT_DIGEST_MISMATCH';
+                throw digestError;
+            }
+            if (mathmlMode) {
+                try {
+                    // Confirm the container transport using the same byte snapshot
+                    // that passed the digest check; do not read the output again.
+                    var outputMathML = ctx.mathmlCore.extract(outputChunks.join(''), row.extension);
+                    if (!outputMathML || typeof outputMathML.mathml !== 'string')
+                        throw localError('The saved equation contains no readable MathML.',
+                            'В сохранённой формуле отсутствует доступный MathML.');
+                    if (outputMathML.mathml !== row.label &&
+                            mathmlComparator.normalize(outputMathML.mathml) !== normalizedLabel)
+                        throw localError('The MathML in the saved equation differs from the edited label.',
+                            'MathML сохранённой формулы отличается от отредактированной метки.');
+                } catch (mathmlCheckError) {
+                    var outputMathMLError = localError(
+                        'Cannot verify MathML in the saved equation.\n' + cause(mathmlCheckError, true),
+                        'Не удалось подтвердить MathML сохранённой формулы.\n' + cause(mathmlCheckError));
+                    outputMathMLError.mtCode = 'INVALID_OUTPUT_MATHML';
+                    throw outputMathMLError;
+                } finally {
+                    outputChunks = null;
+                }
+            }
+            var modified = optional(written, 'modified');
+            row.outputStamp = modified && isFinite(modified.getTime()) ? modified.getTime() : null;
+            ready.push(row);
+            row.prepared = true;
+        } catch (error) {
+            var message = cause(error), origin = cause(error, true);
+            if (generated || (error && error.mtftUncertain)) {
+                if (mathmlMode) row.outputMayExist = true;
+                message += '\n' + tr('Check the output file: ', 'Проверьте выходной файл: ') + row.output.fsName;
+                origin += '\nCheck the output file: ' + row.output.fsName;
+            }
+            var rejected = labelRejected(error);
+            if (rejected) counts.conversionErrors++;
+            else counts.serviceErrors++;
+            issue(row, rejected ? 'LABEL_CONVERSION_FAILED' : 'RENDER_SERVICE_OR_FILE_FAILED', message, origin);
+            stopBatch = batchFailure(error);
+        }
+        // The native call is synchronous. Handle cancellation after it returns.
+        update(tr('Checking conversion result', 'Проверка результата преобразования'),
+            index, total, row.output.fsName, index === total);
+        return stopBatch;
+    }
+
+    function main() {
+        if (!app.documents.length) {
+            setLanguage(MTFormulaLabelSettings(ctx, true));
+            throw localError('Open an InDesign publication first.', 'Сначала откройте публикацию InDesign.');
+        }
+        doc = materialize(app.activeDocument);
+        var select = app.selection, selection = [], i, frame, label, row, latex, matches, reading;
+        var normalizedSource, normalizedLabel;
+        for (i = 0; i < select.length; i++) selection.push(materialize(select[i]));
+        if (cs4) {
+            var legacyFile = new File(scriptFolder.fullName + '/MT-Legacy.jsx');
+            if (!legacyFile.exists) throw Error('Missing MT-Legacy.jsx: ' + legacyFile.fsName);
+            var legacyFactory = $.evalFile(legacyFile);
+            legacy = legacyFactory(legacyFile);
+        }
+        docId = documentId(doc, false);
+        ensureDocument();
+        journal.bind(doc);
+        ctx.doc = doc;
+        settings = MTFormulaLabelSettings(ctx);
+        ctx.settings = settings.values;
+        setLanguage(ctx.settings.myLanguage);
+        if (mathmlMode) {
+            ctx.mathmlCore = MTMathMLLabelCore();
+            mathmlComparator = MTFormulaLabelMathMLCompare();
+        }
+        requireGateProfile(true);
+        progress = MTFormulaLabelProgress(title, ctx.settings.myCP, tr, journal.write);
+        source = MTFormulaLabelSource(ctx);
+        ctx.checkSource = source.checkSource;
+
+        journal.write('START', 'SCRIPT_ENTRY', doc.name,
+            'HostVersion=' + app.version + ' | Scope=' + (selection.length ? 'Selection' : 'Document'));
+        update(tr('Collecting formula rectangles', 'Сбор прямоугольников с формулами'), 0, 0, '', true);
+        var frames = source.collect(selection);
+        if (cancelled()) return;
+        if (!frames.length) {
+            var emptyScope = selection.length ?
+                tr('No formula rectangles in the selection.', 'В выделении нет прямоугольников с формулами.') :
+                tr('No rectangles containing graphics in the document.', 'В публикации нет прямоугольников с графикой.');
+            note(null, tr('Scope', 'Область обработки'), emptyScope);
+            return;
+        }
+
+        var blocked = false;
+        for (i = 0; i < frames.length; i++) {
+            if (!update(tr('Reading existing formulas', 'Чтение исходных формул'), i, frames.length, '')) break;
+            ensureDocument();
+            frame = frames[i];
+            row = {frame: frame, frameId: numericId(frame)};
+            counts.checked++;
+            reading = true;
+            try {
+                label = String(frame.label);
+                if (importMode && !/\S/.test(label)) { counts.empty++; continue; }
+                row = source.snapshot(frame, label) || row;
+                if (!row.graphic) { counts.other++; continue; }
+                latex = mathmlMode ? source.extractMathML(row) : source.extractLatex(row);
+                if (cancelled()) break;
+                if (latex === null || latex === undefined) { counts.other++; continue; }
+                counts.formulas++;
+                if (mathmlMode) {
+                    try { normalizedSource = mathmlComparator.normalize(latex); }
+                    catch (xmlError) {
+                        var sourceError = localError(
+                            'Cannot read MathML in the original equation.\n' + cause(xmlError, true),
+                            'Не удалось прочитать MathML исходной формулы.\n' + cause(xmlError));
+                        throw sourceError;
+                    }
+                }
+                reading = false;
+                normalizedLabel = null;
+                if (mathmlMode && importMode)
+                    normalizedLabel = row.label === latex ? normalizedSource : mathmlComparator.normalize(row.label);
+                matches = importMode && (mathmlMode ? normalizedSource === normalizedLabel :
+                    MTFormulaLabelLatexEqual(latex, row.label));
+                if (!mathmlMode) source.reportDiagnostics(row, matches);
+                if (importMode) blocked = prepareImport(row, matches, i + 1, frames.length, normalizedLabel);
+                else exportLabel(row, latex);
+            } catch (error) {
+                if (reading) counts.readErrors++;
+                var rejectedMathML = mathmlMode && !reading && labelRejected(error);
+                if (rejectedMathML) counts.conversionErrors++;
+                issue(row, reading ? 'SOURCE_READ_FAILED' :
+                    (rejectedMathML ? 'LABEL_CONVERSION_FAILED' : 'FORMULA_PROCESSING_FAILED'),
+                    cause(error), cause(error, true));
+                if (error && (error.mtFatal || error.mtInteractionFailure)) return;
+                blocked = batchFailure(error);
+            } finally {
+                if (mathmlMode && row.output && !row.prepared && !row.outputMayExist)
+                    settings.releaseSourceAllocation(row.output);
+                source.releaseProfile(row);
+                if (!row.prepared) source.release(row);
+            }
+            if (blocked) break;
+        }
+        if (blocked && i + 1 < frames.length) {
+            var remaining = frames.length - i - 1;
+            var reason = 'Rectangles not checked because of a shared error: ' + remaining;
+            note(null, tr('Run stopped', 'Обработка прервана'),
+                tr('Rectangles not checked because of a shared error: ',
+                    'Не проверено прямоугольников из-за общей ошибки: ') + remaining);
+            journal.write('WARN', 'BATCH_BLOCKED', '', reason);
+        }
+        if (importMode && ready.length && !cancelled()) MTFormulaLabelPlacement(ctx).apply(ready);
+    }
+
+    function close() {
+        if (source) {
+            try { source.cleanup(); }
+            catch (error) { warn(null, cause(error), cause(error, true)); }
+        }
+        if (progress) progress.close();
+        var i, row;
+        for (i = 0; i < ready.length; i++) {
+            row = ready[i];
+            if (!row.applied) {
+                var path = row.output.fsName;
+                var detail = row.installedWithoutFinalLayout ?
+                    tr('Installed before the layout was finished: ', 'Файл установлен до завершения оформления: ') :
+                    tr('The rendered file was not confirmed as installed: ', 'Установка созданного файла не подтверждена: ');
+                note(row, tr('Output file to review', 'Выходной файл для проверки'), detail + path);
+                journal.write('WARN', row.installedWithoutFinalLayout ?
+                    'INSTALLED_WITH_INCOMPLETE_LAYOUT' : 'OUTPUT_NOT_CONFIRMED_INSTALLED', rowName(row), path);
+            }
+        }
+        var details = 'checked=' + counts.checked + ' | formulas=' + counts.formulas +
+            ' | changed=' + counts.changed + ' | partial=' + counts.partial + ' | renders=' + counts.renders +
+            ' | readErrors=' + counts.readErrors + ' | conversionErrors=' + counts.conversionErrors +
+            ' | serviceErrors=' + counts.serviceErrors +
+            ' | errors=' + counts.errors + ' | cancelled=' + cancelled();
+        journal.write('END', 'RUN_RESULT', '', details);
+        journal.write('PERF', 'PERF_FORMULA_LABEL', '', details + ' | elapsed_ms=' + (new Date().getTime() - started));
+        journal.finish();
+    }
+
+    function report() {
+        var summary = [tr('Rectangles checked: ', 'Проверено прямоугольников: ') + counts.checked,
+            tr('MathType formulas read: ', 'Прочитано формул MathType: ') + counts.formulas,
+            (importMode ? tr('Formulas replaced: ', 'Заменено формул: ') : tr('Labels written: ', 'Записано меток: ')) + counts.changed,
+            tr('Matching records: ', 'Совпадений: ') + counts.same,
+            tr('Skipped non-formula graphics: ', 'Пропущено объектов без формулы: ') + counts.other,
+            tr('Source read errors: ', 'Ошибок чтения исходников: ') + counts.readErrors,
+            tr('Errors: ', 'Всего ошибок: ') + counts.errors];
+        if (importMode) {
+            summary.push(tr('Empty labels: ', 'Пустых меток: ') + counts.empty);
+            summary.push(tr('Label conversion errors: ', 'Ошибок преобразования меток: ') + counts.conversionErrors);
+            summary.push(tr('Render service or file errors: ', 'Ошибок сервиса или файла при создании формулы: ') + counts.serviceErrors);
+            if (!mathmlMode)
+                summary.push(tr('Replaced with partial conversion: ', 'Заменено с частичным преобразованием: ') + counts.partial);
+        }
+        if (cancelled()) summary.push(tr('Cancelled by the user.', 'Работа остановлена пользователем.'));
+        if (journal.path()) summary.push(tr('Log: ', 'Журнал: ') + journal.path());
+        if (journal.failed()) summary.push(tr('Some log records could not be written.', 'Не удалось записать часть строк журнала.'));
+        try {
+            var dialog = new Window('dialog', title);
+            dialog.orientation = 'column';
+            dialog.alignChildren = ['fill', 'top'];
+            var overview = dialog.add('edittext', undefined, summary.join('\n'),
+                {multiline: true, readonly: true, scrolling: true});
+            overview.preferredSize = [700, 220];
+            if (entries.length) {
+                var list = dialog.add('listbox'), i;
+                list.preferredSize = [700, 150];
+                for (i = 0; i < entries.length; i++) list.add('item', entries[i].name);
+                var detail = dialog.add('edittext', undefined, entries[0].detail,
+                    {multiline: true, readonly: true, scrolling: true});
+                detail.preferredSize = [700, 125];
+                list.onChange = function () {
+                    if (list.selection) detail.text = entries[list.selection.index].detail;
+                };
+                list.selection = 0;
+            }
+            dialog.add('button', undefined, 'OK', {name: 'ok'});
+            dialog.show();
+        } catch (uiError) {
+            var j;
+            for (j = 0; j < entries.length; j++) summary.push(entries[j].name + '\n' + entries[j].detail);
+            alert(summary.join('\n'), title);
+        }
+    }
+
+    try { main(); }
+    catch (error) { issue(null, 'RUN_FAILED', cause(error), cause(error, true)); }
+    finally { close(); }
+    report();
+}

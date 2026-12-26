@@ -1,0 +1,363 @@
+﻿/*
+ * Compare the spelling of two LaTeX formulas, ignoring ordinary whitespace
+ * only in math tokens. Keep the original label for the conversion request.
+ */
+function MTFormulaLabelLatexEqual(left, right) {
+    if (left === right) return true;
+
+    // These commands take math tokens, or take no argument. Commands with
+    // package-specific syntax, dimensions, or unknown arguments stay literal.
+    var mathCommand = new RegExp("^(?:" +
+        "alpha|beta|gamma|delta|epsilon|varepsilon|zeta|eta|theta|vartheta|iota|kappa|varkappa|lambda|" +
+        "mu|nu|xi|omicron|pi|varpi|rho|varrho|sigma|varsigma|tau|upsilon|phi|varphi|chi|psi|omega|" +
+        "Gamma|Delta|Theta|Lambda|Xi|Pi|Sigma|Upsilon|Phi|Psi|Omega|frac|dfrac|tfrac|binom|dbinom|" +
+        "tbinom|sqrt|left|right|middle|langle|rangle|lbrace|rbrace|lfloor|rfloor|lceil|rceil|vert|" +
+        "Vert|lvert|rvert|lVert|rVert|times|cdot|div|pm|mp|ast|star|circ|bullet|infty|partial|nabla|" +
+        "ell|hbar|imath|jmath|le|leq|ge|geq|ne|neq|approx|sim|simeq|equiv|propto|in|notin|subset|" +
+        "subseteq|supset|supseteq|cup|cap|emptyset|varnothing|forall|exists|neg|land|lor|to|mapsto|" +
+        "leftarrow|rightarrow|leftrightarrow|Leftarrow|Rightarrow|Leftrightarrow|uparrow|downarrow|" +
+        "updownarrow|Uparrow|Downarrow|Updownarrow|sum|prod|coprod|int|iint|iiint|oint|limits|" +
+        "nolimits|displaystyle|textstyle|scriptstyle|scriptscriptstyle|sin|cos|tan|cot|sec|csc|sinh|" +
+        "cosh|tanh|arcsin|arccos|arctan|log|ln|exp|lim|max|min|sup|inf|det|gcd|overline|underline|bar|" +
+        "hat|widehat|tilde|widetilde|vec|dot|ddot|breve|check|acute|grave|overset|underset|mathrm|" +
+        "mathit|mathbf|mathsf|mathtt|mathnormal|mathbb|mathcal|mathscr|mathfrak|ldots|cdots|vdots|" +
+        "ddots|quad|qquad|enspace|thinspace|medspace|thickspace|negthinspace|substack|cr)$");
+    var literalArgument = /^(?:text|mbox|operatorname|rm|tag|label|textrm|textit|textbf|textsf|texttt|textup|textnormal|textmd|emph)$/;
+    var controlSymbol = /^[{}%$&#_()\[\],;:!| \/\t\r\n]$/;
+    var mathEnvironment = /^(?:array|gathered|[pbBvV]?(?:small)?matrix\*?)$/;
+    var rowRule = /^(?:hline|hdashline)$/;
+    var simpleColumns = /^[lcr|: \t\r\n]+$/;
+    var matrixCenterline = "\\iffalse MTFileTools matrix-valign=1\\fi ";
+
+    function isMathSpace(c) {
+        return c === " " || c === "\t" || c === "\r" || c === "\n";
+    }
+
+    function skipMathSpace(source, pos) {
+        while (isMathSpace(source.charAt(pos))) pos++;
+        return pos;
+    }
+
+    function isLetter(c) {
+        var code = c.charCodeAt(0);
+        return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+    }
+
+    function commentEnd(source, pos) {
+        while (pos < source.length && source.charAt(pos) !== "\r" && source.charAt(pos) !== "\n") pos++;
+        if (source.charAt(pos) === "\r") pos++;
+        if (source.charAt(pos) === "\n") pos++;
+        return pos;
+    }
+
+    // TeX ignores separators between the parts of a known command. Record
+    // only these gaps. Raw values and comments (including their line ends)
+    // survive comparison byte for byte.
+    function nextSyntaxPosition(source, pos, gaps) {
+        while (true) {
+            var start = pos;
+            pos = skipMathSpace(source, pos);
+            if (pos > start) gaps.push([start, pos]);
+            if (source.charAt(pos) !== "%") return pos;
+            pos = commentEnd(source, pos + 1);
+        }
+    }
+
+    function syntaxToken(source, start, end, gaps) {
+        var parts = [], i;
+        for (i = 0; i < gaps.length && gaps[i][0] < end; i++) {
+            parts.push(source.substring(start, gaps[i][0]));
+            start = gaps[i][1];
+        }
+        parts.push(source.substring(start, end));
+        return parts.join("");
+    }
+
+    function delimitedEnd(source, pos, closing) {
+        var depth = 0;
+        while (pos < source.length) {
+            var c = source.charAt(pos++);
+            if (c === "\\") pos++;
+            else if (c === "%") pos = commentEnd(source, pos);
+            else if (c === "{") depth++;
+            else if (c === closing && depth === 0) return pos;
+            else if (c === "}") {
+                if (depth === 0) return -1;
+                depth--;
+            }
+        }
+        return -1;
+    }
+
+    function environmentEnd(cursor, command, pos, gaps) {
+        var source = cursor.source;
+        var start = nextSyntaxPosition(source, pos, gaps);
+        if (source.charAt(start) !== "{") return -1;
+        var end = delimitedEnd(source, start + 1, "}");
+        if (end < 0) return -1;
+        var name = source.substring(start + 1, end - 1);
+        if (!mathEnvironment.test(name)) return -1;
+
+        var environments = cursor.environments;
+        if (command === "end") {
+            if (environments[environments.length - 1] !== name) return -1;
+            environments.pop();
+            return end;
+        }
+
+        if (name === "array" || name === "gathered" || name.charAt(name.length - 1) === "*") {
+            start = nextSyntaxPosition(source, end, gaps);
+            if (source.charAt(start) === "[") {
+                end = delimitedEnd(source, start + 1, "]");
+                if (end < 0) return -1;
+                if (name === "array") start = nextSyntaxPosition(source, end, gaps);
+            }
+        }
+        if (name === "array") {
+            if (source.charAt(start) !== "{") return -1;
+            end = delimitedEnd(source, start + 1, "}");
+            // Custom preambles may put cells in text mode. Keep them literal.
+            if (end < 0 || !simpleColumns.test(source.substring(start + 1, end - 1))) return -1;
+            start = nextSyntaxPosition(source, end, gaps);
+            if (source.substr(start, matrixCenterline.length) === matrixCenterline) {
+                end = start + matrixCenterline.length;
+            }
+        }
+        environments.push(name);
+        return end;
+    }
+
+    function rowBreakEnd(source, pos, gaps) {
+        // Keep the raw TeX dimension and any modifier with the row separator.
+        var start = nextSyntaxPosition(source, pos, gaps);
+        if (source.charAt(start) === "*") {
+            pos = start + 1;
+            start = nextSyntaxPosition(source, pos, gaps);
+        }
+        if (source.charAt(start) === "[") return delimitedEnd(source, start + 1, "]");
+        return pos;
+    }
+
+    function nextToken(cursor) {
+        var source = cursor.source;
+        var start = skipMathSpace(source, cursor.pos);
+        if (start >= source.length) return null;
+
+        var c = source.charAt(start);
+        var end = start + 1, gaps = null;
+        if (c === "%") {
+            // Keep the comment including its terminator. Moving that newline
+            // can move formula tokens into or out of the comment.
+            end = commentEnd(source, end);
+        } else if (cursor.literal) {
+            if (c === "*" && (cursor.literal === "operatorname" || cursor.literal === "tag")) {
+                cursor.literal = "group";
+            } else {
+                end = c === "{" ? delimitedEnd(source, end, "}") : -1;
+                if (end < 0) end = source.length;
+                cursor.literal = "";
+            }
+        } else if (c === "\\") {
+            if (isLetter(source.charAt(end))) {
+                while (isLetter(source.charAt(end))) end++;
+                var command = source.substring(start + 1, end);
+                if (command === "begin" || command === "end") {
+                    gaps = [];
+                    end = environmentEnd(cursor, command, end, gaps);
+                } else if (literalArgument.test(command)) cursor.literal = command;
+                else if (!mathCommand.test(command) && !MTFormulaLabelSymbolNames["$" + command] &&
+                         !(cursor.environments.length && rowRule.test(command))) end = source.length;
+            } else {
+                // The character after backslash is part of a control token.
+                // A line break command may also have a raw optional argument.
+                if (source.charAt(end) === "\\") {
+                    gaps = [];
+                    end = rowBreakEnd(source, end + 1, gaps);
+                } else if (controlSymbol.test(source.charAt(end))) end++;
+                else end = source.length;
+            }
+        } else if (c === "$") {
+            // Two adjacent dollars delimit display math. Separate tokens
+            // must remain separate even if the space between them is ignored.
+            while (source.charAt(end) === "$") end++;
+        } else {
+            var first = c.charCodeAt(0);
+            var second = source.charCodeAt(end);
+            if (first >= 0xD800 && first <= 0xDBFF && second >= 0xDC00 && second <= 0xDFFF) end++;
+        }
+        if (end < 0) {
+            // Unknown environment, raw preamble, or malformed argument.
+            // Its context cannot be resumed safely.
+            end = source.length;
+            gaps = null;
+        }
+        cursor.pos = end;
+        return gaps && gaps.length ? syntaxToken(source, start, end, gaps) : source.substring(start, end);
+    }
+
+    var a = {source: left, pos: 0, literal: "", environments: []};
+    var b = {source: right, pos: 0, literal: "", environments: []};
+    var aToken, bToken;
+    do {
+        aToken = nextToken(a);
+        bToken = nextToken(b);
+        if (aToken !== bToken) return false;
+    } while (aToken !== null);
+    return true;
+}
+
+// Additional canonical, argument-free symbols from LatexMTEF.SymbolName:
+// the first name for each code in SYMBOLS, followed by EXTRA_SYMBOLS.
+// Keep custom commands out of this dictionary. Build it once per script run.
+var MTFormulaLabelSymbolNames = (function () {
+    var words = (
+        "APLboxquestion APLboxupcaret APLnotbackslash APLnotslash Angstrom Barv BbbC BbbGamma BbbH BbbN BbbP " +
+        "BbbPi BbbQ BbbR BbbZ Bbbgamma Bbbpi Bbbsum Bumpeq Cap Colon Coloneq Cup DDownarrow DashV DashVDash " +
+        "Dashv Ddownarrow Doteq Equiv Eulerconst Exclam Finv Game Gt Hermaphrodite Im Join LLeftarrow Lbrbrak " +
+        "Ldsh Lleftarrow Longleftarrow Longleftrightarrow Longmapsfrom Longmapsto Longrightarrow Lparengtr Lsh " +
+        "Lt Lvzigzag Mapsfrom Mapsto Nearrow Not Nwarrow Otimes Planckconst Prec PropertyLine QED Question " +
+        "RRightarrow Rbrbrak Rdsh Re Rparenless Rrightarrow Rsh Rvzigzag Searrow Sqcap Sqcup Subset Succ Supset " +
+        "Swarrow UUparrow Uuparrow VDash Vbar Vdash Vee Vvdash Vvert Wedge Yup Zbar accurrent acidfree " +
+        "acwcirclearrow acwgapcirclearrow acwleftarcarrow acwopencirclearrow acwoverarcarrow acwunderarcarrow " +
+        "adots aleph amalg angdnr angle angles angleubar approxeq approxeqq approxident arceq assert asteq " +
+        "astrosun asymp awint bNot backcong backdprime backprime backsim backsimeq backslash backtrprime " +
+        "bagmember barV barcap barcup bardownharpoonleft bardownharpoonright barleftarrow " +
+        "barleftarrowrightarrowbar barleftharpoondown barleftharpoonup barovernorthwestarrow " +
+        "barrightarrowdiamond barrightharpoondown barrightharpoonup baruparrow barupharpoonleft " +
+        "barupharpoonright barvee barwedge bbrktbrk bdtriplevdash because benzenr beth between " +
+        "bigblacktriangledown bigblacktriangleup bigbot bigcap bigcup bigcupdot biginterleave bigodot bigoplus " +
+        "bigotimes bigslopedvee bigslopedwedge bigsqcap bigsqcup bigstar bigtalloblong bigtimes bigtop " +
+        "bigtriangledown bigtriangleleft biguplus bigvee bigwedge bigwhitestar blackcircledownarrow " +
+        "blackcircledrightdot blackcircledtwodots blackcircleulquadwhite blackdiamonddownarrow blackhourglass " +
+        "blackinwhitediamond blackinwhitesquare blacklefthalfcircle blackpointerleft blackpointerright " +
+        "blackrighthalfcircle blacksmiley blacktriangle blacktriangledown blacktriangleleft blacktriangleright " +
+        "blanksymbol blkhorzoval blkvertoval blockfull blockhalfshaded blocklefthalf blocklowhalf blockqtrshaded " +
+        "blockrighthalf blockthreeqtrshaded blockuphalf botsemicircle bowtie boxast boxbar boxbox boxbslash " +
+        "boxcircle boxdiag boxdot boxminus boxonbox boxplus boxtimes bsimilarleftarrow bsimilarrightarrow " +
+        "bsolhsub btimes bullseye bumpeq bumpeqq capbarcup capdot capovercup capwedge caretinsert carriagereturn " +
+        "ccwundercurvearrow cdotp checkmark cirE cirbot circeq circlebottomhalfblack circledS circledast " +
+        "circledbullet circledcirc circleddash circledequal circledownarrow circledparallel circledrightdot " +
+        "circledstar circledtwodots circledvert circledwhitebullet circlehbar circlelefthalfblack circlellquad " +
+        "circlelrquad circleonleftarrow circleonrightarrow circlerighthalfblack circletophalfblack circleulquad " +
+        "circleurquad circleurquadblack circlevertfill cirfnint cirmid cirscir closedvarcap closedvarcup " +
+        "closedvarcupsmashprod closure clubsuit colon coloneq commaminus complement concavediamond " +
+        "concavediamondtickleft concavediamondtickright cong congdot conictaper conjquant csub csube csup csupe " +
+        "cuberoot cupbarcap cupdot cupleftarrow cupovercap cupvee curlyeqprec curlyeqsucc curlyvee curlywedge " +
+        "curvearrowleft curvearrowleftplus curvearrowright curvearrowrightminus cwcirclearrow cwgapcirclearrow " +
+        "cwopencirclearrow cwrightarcarrow cwundercurvearrow dagger daleth danger dashV dashVdash dashcolon " +
+        "dashleftharpoondown dashrightharpoondown dashv dbkarrow ddagger ddotseq degree diagdown diagup diameter " +
+        "diamondbotblack diamondcdot diamondleftarrow diamondleftarrowbar diamondleftblack diamondrightblack " +
+        "diamondsuit diamondtopblack dicei diceii diceiii diceiv dicev dicevi dingasterisk disin disjquant " +
+        "divideontimes divslash doteq dotequiv dotminus dotplus dotsim dotsminusdots dottedcircle dottedsquare " +
+        "dottimes doublebarvee doublebarwedge doubleplus downarrowbar downarrowbarred downdasharrow " +
+        "downdownarrows downfishtail downharpoonleft downharpoonleftbar downharpoonright downharpoonrightbar " +
+        "downharpoonsleftright downrightcurvedarrow downtriangleleftblack downtrianglerightblack downuparrows " +
+        "downupharpoonsleftright downwhitearrow downzigzagarrow dprime draftingarrow drbkarrow dsol dsub dualmap " +
+        "egsdot eighthnote elinters elsdot emptysetoarr emptysetoarrl emptysetobar emptysetocirc enclosecircle " +
+        "enclosediamond enclosesquare enclosetriangle enleadertwodots eparsl eqcirc eqcolon eqdef eqdot eqeq " +
+        "eqeqeq eqgtr eqless eqqgtr eqqless eqqplus eqqsim eqqslantgtr eqqslantless eqsim eqslantgtr eqslantless " +
+        "equalleftarrow equalparallel equalrightarrow equivDD equivVert equivVvert eqvparsl errbarblackcircle " +
+        "errbarblackdiamond errbarblacksquare errbarcircle errbardiamond errbarsquare euro fallingdotseq fbowtie " +
+        "fcmp fdiagovnearrow fdiagovrdiag female fint fisheye flat fltns forks forksnot forkv fourthroot " +
+        "fourvdots fracslash frown fullouterjoin geqq geqqslant geqslant gescc gesdot gesdoto gesdotol gesles gg " +
+        "ggg gggnest gimel glE gla gleichstark glj gnapprox gneq gneqq gnsim gsime gsiml gtcc gtcir gtlpar " +
+        "gtquest gtrapprox gtrarr gtrdot gtreqless gtreqqless gtrless gtrsim harrowextender hatapprox heartsuit " +
+        "hermitmatrix hexagon hexagonblack hknearrow hknwarrow hksearrow hkswarrow hookleftarrow hookrightarrow " +
+        "horizbar hourglass house hrectangle hrectangleblack hyphenbullet hzigzag iiiint iinfin imageof " +
+        "increment intBar intbar intbottom intcap intclockwise intcup intercal interleave intextender intlarhk " +
+        "intprod intprodr inttop intx inversebullet inversewhitecircle invlazys invnot invwhitelowerhalfcircle " +
+        "invwhiteupperhalfcircle isinE isindot isinobar isins isinvb kernelcontraction lAngle lBrace lBrack " +
+        "lParen langledot laplac lat late lbag lblkbrbrak lbracelend lbracemid lbraceuend lbrackextender " +
+        "lbracklend lbracklltick lbrackubar lbrackuend lbrackultick lbrbrak lcurvyangle ldotp leadsto " +
+        "leftarrowapprox leftarrowbackapprox leftarrowbsimilar leftarrowless leftarrowonoplus leftarrowplus " +
+        "leftarrowshortrightarrow leftarrowsimilar leftarrowsubset leftarrowtail leftarrowtriangle leftarrowx " +
+        "leftbkarrow leftcurvedarrow leftdasharrow leftdbkarrow leftdbltail leftdotarrow leftdowncurvedarrow " +
+        "leftfishtail leftharpoondown leftharpoondownbar leftharpoonsupdown leftharpoonup leftharpoonupbar " +
+        "leftharpoonupdash leftleftarrows leftmoon leftouterjoin leftrightarrowcircle leftrightarrows " +
+        "leftrightarrowtriangle leftrightharpoondowndown leftrightharpoondownup leftrightharpoons " +
+        "leftrightharpoonsdown leftrightharpoonsup leftrightharpoonupdown leftrightharpoonupup " +
+        "leftrightsquigarrow leftsquigarrow lefttail leftthreearrows leftthreetimes leftwavearrow leftwhitearrow " +
+        "leqq leqqslant leqslant lescc lesdot lesdoto lesdotor lesges lessapprox lessdot lesseqgtr lesseqqgtr " +
+        "lessgtr lesssim lfbowtie lftimes lgE lgblkcircle lgblksquare lgroup lgwhtcircle lgwhtsquare linefeed ll " +
+        "llangle llarc llblacktriangle llcorner lll lllnest llparenthesis lltriangle lmoustache lnapprox lneq " +
+        "lneqq lnsim longdashv longdivision longleftarrow longleftrightarrow longleftsquigarrow longmapsfrom " +
+        "longmapsto longrightarrow longrightsquigarrow looparrowleft looparrowright lowint lozengeminus " +
+        "lparenextender lparenlend lparenless lparenuend lrarc lrblacktriangle lrcorner lrtriangle lrtriangleeq " +
+        "lsime lsimg lsqhook ltcc ltcir ltimes ltlarr ltquest ltrivb lvboxline lvzigzag male maltese mapsdown " +
+        "mapsfrom mapstochar mapsup mathdollar matheth mathhyphen mathparagraph mathratio mathsection " +
+        "mathsterling mathvisiblespace mathyen mdblkcircle mdblkdiamond mdblklozenge mdblksquare mdlgblkcircle " +
+        "mdlgblkdiamond mdlgblklozenge mdlgblksquare mdlgwhtcircle mdlgwhtdiamond mdlgwhtlozenge mdlgwhtsquare " +
+        "mdsmblkcircle mdsmblksquare mdsmwhtcircle mdsmwhtsquare mdwhtcircle mdwhtdiamond mdwhtlozenge " +
+        "mdwhtsquare measangledltosw measangledrtose measangleldtosw measanglelutonw measanglerdtose " +
+        "measanglerutone measangleultonw measangleurtone measeq measuredangle measuredangleleft " +
+        "measuredrightangle medblackstar medwhitestar mfrakC mfrakH mfrakZ mho mid midbarvee midbarwedge midcir " +
+        "minus minusdot minusfdots minusrdots mitBbbD mitBbbd mitBbbe mitBbbi mitBbbj mlcp models modtwosum " +
+        "mscrB mscrE mscrF mscrH mscrI mscrL mscrM mscrR mscre mscrg mscro multimap multimapinv mupAlpha mupBeta " +
+        "mupChi mupEpsilon mupEta mupIota mupKappa mupMu mupNu mupOmicron mupRho mupTau mupZeta mupomicron " +
+        "mupvarTheta nHdownarrow nHuparrow nLeftarrow nLeftrightarrow nRightarrow nVDash nVdash nVleftarrow " +
+        "nVleftarrowtail nVleftrightarrow nVrightarrow nVrightarrowtail nVtwoheadleftarrow " +
+        "nVtwoheadleftarrowtail nVtwoheadrightarrow nVtwoheadrightarrowtail napprox nasymp natural ncong nearrow " +
+        "neovnwarrow neovsearrow nequiv neswarrow neuter nexists ngeq ngtr ngtrless ngtrsim nhVvert nhpar ni " +
+        "niobar nis nisd nleftarrow nleftrightarrow nleq nless nlessgtr nlesssim nmid nni notaccent nparallel " +
+        "npolint nprec npreccurlyeq nrightarrow nsim nsime nsqsubseteq nsqsupseteq nsubset nsubseteq nsucc " +
+        "nsucccurlyeq nsupset nsupseteq ntrianglelefteq ntrianglerighteq nvDash nvLeftarrow nvLeftrightarrow " +
+        "nvRightarrow nvartriangleleft nvartriangleright nvdash nvinfty nvleftarrow nvleftarrowtail " +
+        "nvleftrightarrow nvrightarrow nvrightarrowtail nvtwoheadleftarrow nvtwoheadleftarrowtail " +
+        "nvtwoheadrightarrow nvtwoheadrightarrowtail nwarrow nwovnearrow nwsearrow obar obot obrbrak obslash " +
+        "odiv odot odotslashdot ogreaterthan oiiint oiint ointctrclockwise olcross olessthan ominus operp oplus " +
+        "opluslhrim oplusrhrim origof oslash otimes otimeshat otimeslhrim otimesrhrim parallel parallelogram " +
+        "parallelogramblack parsim partialmeetcontraction pentagon pentagonblack perp perps pitchfork plusdot " +
+        "pluseqq plushat plussim plussubtwo plustrif pointint postalmark prec precapprox preceq preceqq " +
+        "precnapprox precneq precneqq precnsim precsim prime profline profsurf prurel pullback pushout qprime " +
+        "quarternote questeq rAngle rBrace rBrack rParen rangledot rangledownzigzagarrow rbag rblkbrbrak " +
+        "rbracelend rbracemid rbraceuend rbrackextender rbracklend rbracklrtick rbrackubar rbrackuend " +
+        "rbrackurtick rbrbrak rcurvyangle rdiagovfdiag rdiagovsearrow revangle revangleubar revemptyset " +
+        "reversesolidus revnmid rfbowtie rftimes rgroup rightangle rightanglemdot rightanglesqr rightarrowapprox " +
+        "rightarrowbackapprox rightarrowbar rightarrowbsimilar rightarrowdiamond rightarrowgtr rightarrowonoplus " +
+        "rightarrowplus rightarrowshortleftarrow rightarrowsimilar rightarrowsupset rightarrowtail " +
+        "rightarrowtriangle rightarrowx rightbkarrow rightcurvedarrow rightdasharrow rightdbltail rightdotarrow " +
+        "rightdowncurvedarrow rightfishtail rightharpoondown rightharpoondownbar rightharpoonsupdown " +
+        "rightharpoonup rightharpoonupbar rightharpoonupdash rightimply rightleftarrows rightleftharpoons " +
+        "rightleftharpoonsdown rightleftharpoonsup rightmoon rightouterjoin rightpentagon rightpentagonblack " +
+        "rightrightarrows righttail rightthreearrows rightthreetimes rightwavearrow rightwhitearrow ringplus " +
+        "risingdotseq rmoustache rparenextender rparengtr rparenlend rparenuend rppolint rrangle rrparenthesis " +
+        "rsolbar rsqhook rsub rtimes rtriltri ruledelayed rvboxline rvzigzag sansLmirrored sansLturned scpolint " +
+        "scurel searrow seovnearrow setminus sharp shortdowntack shortlefttack shortrightarrowleftarrow " +
+        "shortuptack shuffle simgE simgtr similarleftarrow similarrightarrow simlE simless simminussim simneqq " +
+        "simplus simrdots sinewave smallblacktriangleleft smallblacktriangleright smallin smallni " +
+        "smalltriangleleft smalltriangleright smashtimes smblkdiamond smblklozenge smblksquare smeparsl smile " +
+        "smt smte smwhitestar smwhtcircle smwhtdiamond smwhtlozenge smwhtsquare spadesuit sphericalangle " +
+        "sphericalangleup sqcap sqcup sqint sqlozenge sqrtbottom sqsubset sqsubseteq sqsubsetneq sqsupset " +
+        "sqsupseteq sqsupsetneq squarebotblack squarecrossfill squarehfill squarehvfill squareleftblack " +
+        "squarellblack squarellquad squarelrblack squarelrquad squareneswfill squarenwsefill squarerightblack " +
+        "squaretopblack squareulblack squareulquad squareurblack squareurquad squarevfill squoval sslash stareq " +
+        "strns subedot submult subrarr subsetapprox subsetcirc subsetdot subseteqq subsetneq subsetneqq " +
+        "subsetplus subsim subsub subsup succ succapprox succeq succeqq succnapprox succneq succneqq succnsim " +
+        "succsim sumbottom sumint sumtop sun supdsub supedot suphsol suphsub suplarr supmult supsetapprox " +
+        "supsetcirc supsetdot supseteqq supsetneq supsetneqq supsetplus supsim supsub supsup surd swarrow " +
+        "talloblong therefore thermod threedangle threedotcolon tieconcat tieinfty timesbar tminus toea tona top " +
+        "topbot topcir topfork topsemicircle tosa towa tplus trapezium triangle trianglecdot triangledown " +
+        "triangleleft triangleleftblack trianglelefteq triangleminus triangleodot triangleplus triangleq " +
+        "triangleright trianglerightblack trianglerighteq triangles triangleserifs triangletimes triangleubar " +
+        "tripleplus trprime trslash turnangle turnediota turnednot twocaps twocups twoheaddownarrow " +
+        "twoheadleftarrow twoheadleftarrowtail twoheadleftdbkarrow twoheadmapsfrom twoheadmapsto " +
+        "twoheadrightarrow twoheadrightarrowtail twoheaduparrow twoheaduparrowcircle twolowline twonotes " +
+        "typecolon ubrbrak ularc ulblacktriangle ulcorner ultriangle uminus upDigamma upand uparrowbarred " +
+        "uparrowoncircle upbackepsilon updasharrow updigamma updownarrowbar updownarrows updownharpoonleftleft " +
+        "updownharpoonleftright updownharpoonrightleft updownharpoonrightright updownharpoonsleftright " +
+        "upfishtail upharpoonleft upharpoonleftbar upharpoonright upharpoonrightbar upharpoonsleftright upin " +
+        "upint uplus uprightcurvearrow upuparrows upwhitearrow urarc urblacktriangle urcorner urtriangle vBar " +
+        "vBarv vDdash varVdash varbarwedge varcarriagereturn varclubsuit vardiamondsuit vardoublebarwedge " +
+        "varheartsuit varhexagon varhexagonblack varhexagonlrbonds varisinobar varisins varlrtriangle varniobar " +
+        "varnis varointclockwise varspadesuit varstar vartriangle vartriangleleft vartriangleright varveebar " +
+        "vbraceextender vbrtri vdash vectimes vee veebar veedot veedoublebar veeeq veemidvert veeodot veeonvee " +
+        "veeonwedge viewdata vlongdash vrectangle vrectangleblack vysmblkcircle vysmblksquare vysmwhtsquare " +
+        "vzigzag wedge wedgebar wedgedot wedgedoublebar wedgemidvert wedgeodot wedgeonwedge wedgeq " +
+        "whitearrowupfrombar whiteinwhitetriangle whitepointerleft whitepointerright whitesquaretickleft " +
+        "whitesquaretickright whthorzoval whtvertoval wideangledown wideangleup wp wr xbsol xsol zcmp zpipe " +
+        "zproject"
+    ).split(" ");
+    var symbols = {}, i;
+    for (i = 0; i < words.length; i++) symbols["$" + words[i]] = true;
+    return symbols;
+}());

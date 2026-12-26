@@ -1,0 +1,712 @@
+﻿function MTFormulaLabelPlacement(ctx) {
+    var doc = ctx.doc, tr = ctx.tr;
+    var title = ctx.title || 'MT-LatexLabel2Mathtype';
+
+    function read(object, property) {
+        try { return object[property]; } catch (ignored) { return undefined; }
+    }
+
+    function valid(object) {
+        try { return Boolean(object) && object.isValid !== false; } catch (ignored) { return false; }
+    }
+
+    function kind(object) {
+        try { return object.constructor.name; } catch (ignored) { return ''; }
+    }
+
+    function concrete(object) {
+        return object.getElements ? object.getElements()[0] : object;
+    }
+
+    function fail(en, ru) {
+        var error = Error(tr(en, ru));
+        error.mtEnglish = en;
+        throw error;
+    }
+
+    function number(value, field) {
+        if (typeof value !== 'number' || !isFinite(value)) {
+            fail('Invalid numeric value: ' + field, 'Некорректное числовое значение: ' + field);
+        }
+        return value;
+    }
+
+    function message(error) {
+        var detail = error && error.message ? String(error.message) : String(error);
+        if (error && !error.mtEnglish) {
+            var line = read(error, 'line'), file = read(error, 'fileName');
+            if (typeof line === 'number' && line > 0)
+                detail += '\n' + (file ? String(file) + ' | ' : '') + 'line=' + line;
+        }
+        return detail;
+    }
+
+    function english(error) {
+        return error && error.mtEnglish ? String(error.mtEnglish) : message(error);
+    }
+
+    function identity(object) {
+        var type = kind(object), specifier, id;
+        if (valid(object)) {
+            // Text positions have a specifier but no individual DOM ID.
+            // Resolve page-item specifiers before comparing a replaced graphic.
+            try {
+                object = concrete(object);
+                type = kind(object);
+                specifier = object.toSpecifier();
+                if (typeof specifier === 'string' && specifier.length) return type + ':' + specifier;
+            } catch (noSpecifier) {}
+            if (!/^(Character|InsertionPoint|Text|TextStyleRange|TextColumn|Paragraph|Line|Word|Cell)$/.test(type)) {
+                // Convert inside the try because ExtendScript can defer the native getter.
+                try {
+                    id = object.id;
+                    if (id !== null && id !== undefined) {
+                        id = Number(id);
+                        if (isFinite(id)) return type + ':id=' + id;
+                    }
+                } catch (noId) {}
+            }
+        }
+        fail('Could not identify the InDesign object (' + type + ').',
+            'Не удалось определить объект InDesign (' + type + ').');
+    }
+
+    function anchorOf(frame) {
+        var child = frame, parent, count = 0;
+        while (valid(child) && count++ < 150) {
+            parent = read(child, 'parent');
+            if (kind(parent) === 'Character') return {root: child, character: concrete(parent)};
+            if (!valid(parent) || kind(parent) !== 'Group') return null;
+            child = parent;
+        }
+        return null;
+    }
+
+    // Alter the text anchor of a group only when the equation is its sole page item.
+    function ownsAnchor(frame, anchor) {
+        var child = frame, parent, count = 0;
+        while (valid(child) && count++ < 150) {
+            if (identity(child) === identity(anchor.root)) return true;
+            parent = child.parent;
+            if (kind(parent) !== 'Group' || parent.pageItems.length !== 1) return false;
+            child = parent;
+        }
+        return false;
+    }
+
+    function verifyFrame(row, snapshot) {
+        ctx.ensureDocument();
+        var frame = row.frame, owner, count = 0;
+        if (!valid(frame) || (row.frameMatches ? !row.frameMatches() : String(frame.id) !== String(row.frameId)))
+            fail('The equation frame is unavailable.', 'Фрейм формулы недоступен.');
+        owner = frame;
+        while (valid(owner) && kind(owner) !== 'Document' && count++ < 150) owner = owner.parent;
+        if (!valid(owner) || kind(owner) !== 'Document' || !ctx.sameDocument(owner))
+            fail('The frame belongs to another document.', 'Фрейм принадлежит другой публикации.');
+        if ((row.parentMatches ? !row.parentMatches() : identity(frame.parent) !== snapshot.parent) ||
+            identity(frame.itemLayer) !== snapshot.layer)
+            fail('The equation frame changed its parent or layer.', 'У фрейма формулы изменился родитель или слой.');
+        if (String(frame.label) !== row.label)
+            fail('The script label changed during replacement.', 'Метка изменилась во время замены.');
+        if (snapshot.anchor) {
+            var current = anchorOf(frame), position, previous = snapshot.anchor;
+            if (!current || identity(current.root) !== previous.rootKey || identity(current.character) !== previous.character)
+                fail('The text anchor changed during replacement.', 'Текстовая привязка изменилась во время замены.');
+            position = current.root.anchoredObjectSettings;
+            if (Number(position.anchoredPosition) !== previous.position || position.anchorXoffset !== previous.x ||
+                (!previous.alignBaseline && position.anchorYoffset !== previous.y))
+                fail('The anchor position or offset changed during replacement.',
+                    'Положение или сдвиг текстовой привязки изменились во время замены.');
+        }
+        return frame;
+    }
+
+    function currentGraphic(row, snapshot) {
+        var frame = verifyFrame(row, snapshot), graphic;
+        if (frame.graphics.length !== 1)
+            fail('The frame must contain one graphic.', 'Фрейм должен содержать одно изображение.');
+        graphic = concrete(frame.graphics.item(0));
+        var parent = read(graphic, 'parent');
+        if (!valid(graphic) || !valid(parent) || identity(parent) !== identity(frame))
+            fail('Unable to identify the graphic in the frame.', 'Не удалось найти изображение во фрейме.');
+        return graphic;
+    }
+
+    function sameFile(left, right) {
+        // CS4 can report link.filePath as a File or as a native string.
+        var a = String(read(left, 'fsName') || left), b = String(right);
+        if (/windows/i.test($.os)) {
+            a = a.replace(/\\/g, '/').toLowerCase();
+            b = b.replace(/\\/g, '/').toLowerCase();
+        }
+        return a === b;
+    }
+
+    function verifyOutput(row, checkDigest) {
+        var output = new File(row.output.fullName || row.output.fsName), modified;
+        if (!output.exists || output.length !== row.render.bytes)
+            fail('The rendered equation file changed or is missing.', 'Готовый файл формулы изменился или недоступен.');
+        if (typeof row.outputStamp === 'number') {
+            modified = output.modified;
+            if (!modified || modified.getTime() !== row.outputStamp)
+                fail('The rendered equation file changed.', 'Готовый файл формулы изменился.');
+        }
+        if (checkDigest && row.outputDigest && ctx.fileDigest(output, row.render.bytes) !== row.outputDigest)
+            fail('The rendered equation file contents changed.', 'Изменилось содержимое готового файла формулы.');
+        return output;
+    }
+
+    function confirmLink(row, snapshot, embedded) {
+        var graphic = currentGraphic(row, snapshot), link = graphic.itemLink;
+        if (!valid(link) || Number(link.status) !== Number(embedded ? LinkStatus.LINK_EMBEDDED : LinkStatus.NORMAL))
+            fail('InDesign did not confirm the updated equation link.', 'InDesign не подтвердил обновлённую связь формулы.');
+        if (!embedded && !sameFile(link.filePath, row.output.fsName))
+            fail('The updated link points to a different file.', 'Обновлённая связь указывает на другой файл.');
+        if (!embedded) verifyOutput(row);
+        return graphic;
+    }
+
+    function topLeft(frame) {
+        var point = frame.resolve(AnchorPoint.TOP_LEFT_ANCHOR, CoordinateSpaces.PASTEBOARD_COORDINATES, false)[0];
+        return [number(point[0], 'x'), number(point[1], 'y')];
+    }
+
+    function restoreTopLeft(frame, original) {
+        var current = topLeft(frame), dx = original[0] - current[0], dy = original[1] - current[1], matrix;
+        if (Math.abs(dx) < 0.001 && Math.abs(dy) < 0.001) return;
+        matrix = app.transformationMatrices.add({horizontalTranslation: dx, verticalTranslation: dy});
+        frame.transform(CoordinateSpaces.PASTEBOARD_COORDINATES, AnchorPoint.TOP_LEFT_ANCHOR, matrix);
+        current = topLeft(frame);
+        if (Math.abs(original[0] - current[0]) > 0.05 || Math.abs(original[1] - current[1]) > 0.05)
+            fail('The original frame position could not be restored.', 'Не удалось восстановить исходное положение фрейма.');
+    }
+
+    function bounds(frame) {
+        var b = frame.geometricBounds, i;
+        for (i = 0; i < 4; i++) number(b[i], 'geometricBounds');
+        return b;
+    }
+
+    function saveTransform(graphic) {
+        var horizontal = number(graphic.horizontalScale, 'horizontalScale');
+        var vertical = number(graphic.verticalScale, 'verticalScale');
+        if (horizontal === 0 || vertical === 0)
+            fail('Invalid zero graphic scale.', 'Недопустимый нулевой масштаб изображения.');
+        return {
+            horizontalScale: horizontal, verticalScale: vertical,
+            shearAngle: graphic.shearAngle, rotationAngle: graphic.rotationAngle,
+            absoluteFlip: read(graphic, 'absoluteFlip')
+        };
+    }
+
+    function restoreFlip(graphic, flip) {
+        if (flip !== undefined && String(graphic.absoluteFlip) !== String(flip))
+            graphic.absoluteFlip = flip;
+    }
+
+    function restoreTransform(graphic, transform) {
+        if (graphic.rotationAngle !== transform.rotationAngle) graphic.rotationAngle = transform.rotationAngle;
+        if (graphic.shearAngle !== transform.shearAngle) graphic.shearAngle = transform.shearAngle;
+        if (graphic.horizontalScale !== transform.horizontalScale) graphic.horizontalScale = transform.horizontalScale;
+        if (graphic.verticalScale !== transform.verticalScale) graphic.verticalScale = transform.verticalScale;
+    }
+
+    var cropFields = ['leftCrop', 'topCrop', 'rightCrop', 'bottomCrop'];
+
+    function captureCrops(frame) {
+        var crops = [], options = read(frame, 'frameFittingOptions'), i;
+        for (i = 0; i < cropFields.length; i++) crops.push(read(options, cropFields[i]));
+        return crops;
+    }
+
+    function restoreCrops(frame, crops) {
+        var options = read(frame, 'frameFittingOptions'), i;
+        for (i = 0; i < cropFields.length; i++) {
+            if (crops[i] !== undefined && options[cropFields[i]] !== crops[i])
+                options[cropFields[i]] = crops[i];
+        }
+    }
+
+    function wrapOffset(value, mode) {
+        if (!value || typeof value !== 'object' || Number(mode) !== Number(TextWrapModes.JUMP_OBJECT_TEXT_WRAP))
+            return value;
+        var length;
+        try { length = Number(value.length); }
+        catch (unavailableLength) { return value; }
+        // InDesign 19 expects [top, bottom] for Jump Object. Some hosts return four sides.
+        if (ctx.hostVersion >= 19 || (ctx.hostVersion >= 7 && ctx.hostVersion < 9))
+            return length === 4 ? [value[0], value[2]] : value;
+        return length === 2 ? [value[0], 0, value[1], 0] : value;
+    }
+
+    function captureTextWrap(owner, isFrame) {
+        var wrap = read(owner, 'textWrapPreferences');
+        if (!valid(wrap)) return null;
+        var mode = wrap.textWrapMode, state = {textWrapMode: mode, isFrame: isFrame}, contour, type;
+        if (Number(mode) !== Number(TextWrapModes.NONE)) {
+            state.textWrapOffset = wrapOffset(wrap.textWrapOffset, mode);
+            if (typeof NothingEnum !== 'undefined' &&
+                    Number(state.textWrapOffset) === Number(NothingEnum.NOTHING)) delete state.textWrapOffset;
+            if (state.textWrapOffset && typeof state.textWrapOffset.slice === 'function')
+                state.textWrapOffset = state.textWrapOffset.slice(0);
+            state.inverse = wrap.inverse;
+            state.textWrapSide = read(wrap, 'textWrapSide');
+            state.applyToMasterPageOnly = read(wrap, 'applyToMasterPageOnly');
+            if (Number(mode) === Number(TextWrapModes.CONTOUR)) {
+                if (isFrame) state.userModifiedWrap = read(wrap, 'userModifiedWrap');
+                else if (wrap.userModifiedWrap)
+                    fail('The graphic uses a manually edited text wrap contour.',
+                        'У графики вручную изменён контур обтекания.');
+                contour = wrap.contourOptions;
+                type = contour.contourType;
+                state.contour = {contourType: type};
+                if (Number(type) === Number(ContourOptionsTypes.ALPHA_CHANNEL) ||
+                        Number(type) === Number(ContourOptionsTypes.PHOTOSHOP_PATH))
+                    state.contour.contourPathName = contour.contourPathName;
+                if (Number(type) === Number(ContourOptionsTypes.ALPHA_CHANNEL) ||
+                        Number(type) === Number(ContourOptionsTypes.DETECT_EDGES))
+                    state.contour.includeInsideEdges = contour.includeInsideEdges;
+            }
+        }
+        return state;
+    }
+
+    function restoreWrapOffset(wrap, offset, mode) {
+        if (offset && typeof offset.slice === 'function') offset = offset.slice(0);
+        try { wrap.textWrapOffset = offset; }
+        catch (pairError) {
+            if (ctx.hostVersion < 19 || Number(mode) !== Number(TextWrapModes.JUMP_OBJECT_TEXT_WRAP) ||
+                    !offset || typeof offset !== 'object' || offset.length !== 2) throw pairError;
+            // Some InDesign builds also accept the four-side form.
+            try { wrap.textWrapOffset = [offset[0], 0, offset[1], 0]; }
+            catch (fourSideError) { throw pairError; }
+        }
+    }
+
+    function applyWrapField(object, state, key, restore, isFrame) {
+        if (state[key] === undefined) return;
+        var current = object[key];
+        if (key === 'textWrapOffset') current = wrapOffset(current, state.textWrapMode);
+        if (String(current) === String(state[key])) return;
+        if (restore) {
+            if (key === 'textWrapOffset') restoreWrapOffset(object, state[key], state.textWrapMode);
+            else object[key] = state[key];
+        } else if (isFrame) fail('The original frame text wrap could not be preserved.',
+            'Не удалось сохранить исходное обтекание фрейма.');
+        else fail('The original graphic text wrap could not be preserved.',
+            'Не удалось сохранить исходное обтекание графики.');
+    }
+
+    function applyTextWrap(owner, state, restore) {
+        if (!state) return;
+        var wrap = owner.textWrapPreferences, contour, isFrame = state.isFrame;
+        // The mode enables the contour options. The contour type enables a
+        // named path/channel and can change the default offset.
+        applyWrapField(wrap, state, 'textWrapMode', restore, isFrame);
+        if (!restore) applyWrapField(wrap, state, 'userModifiedWrap', false, isFrame);
+        if (state.contour) {
+            contour = wrap.contourOptions;
+            applyWrapField(contour, state.contour, 'contourType', restore, isFrame);
+            applyWrapField(contour, state.contour, 'contourPathName', restore, isFrame);
+            applyWrapField(contour, state.contour, 'includeInsideEdges', restore, isFrame);
+        }
+        applyWrapField(wrap, state, 'textWrapSide', restore, isFrame);
+        applyWrapField(wrap, state, 'inverse', restore, isFrame);
+        applyWrapField(wrap, state, 'applyToMasterPageOnly', restore, isFrame);
+        applyWrapField(wrap, state, 'textWrapOffset', restore, isFrame);
+        if (restore) applyTextWrap(owner, state, false);
+    }
+
+    function baselineInPoints(row, graphic) {
+        var raw = number(row.render.baseline, 'file baseline'), ppi;
+        if (row.render.extension !== 'gif') return raw;
+        ppi = graphic.actualPpi;
+        if (ppi && ppi.length === 2) ppi = ppi[1];
+        if (number(ppi, 'GIF actualPpi') <= 0)
+            fail('Invalid GIF resolution.', 'Некорректное разрешение GIF.');
+        return number(raw * 72 / ppi, 'GIF baseline');
+    }
+
+    function anchorY(item, x, y, isPoint) {
+        var nextX, m;
+        while (kind(item) !== 'Character') {
+            // Include the graphic, its frame and the groups up to their text parent.
+            // The parent space of the anchored item shares the axes of the text frame.
+            if (!valid(item) || !read(item, 'transformValuesOf')) return null;
+            m = item.transformValuesOf(CoordinateSpaces.PARENT_COORDINATES)[0].matrixValues;
+            nextX = x * m[0] + y * m[2];
+            y = x * m[1] + y * m[3];
+            if (isPoint) {
+                nextX += m[4];
+                y += m[5];
+            }
+            x = nextX;
+            item = item.parent;
+        }
+        return number(y, 'formula position in text coordinates');
+    }
+
+    function measureBaselineOffset(row, graphic, snapshot, anchor) {
+        var raw = baselineInPoints(row, graphic), bottom, baseline, inner, parent, limit, scale;
+        if (read(graphic, 'resolve') && typeof BoundingBoxLimits !== 'undefined' &&
+                CoordinateSpaces.INNER_COORDINATES !== undefined &&
+                CoordinateSpaces.PARENT_COORDINATES !== undefined) {
+            inner = CoordinateSpaces.INNER_COORDINATES;
+            parent = CoordinateSpaces.PARENT_COORDINATES;
+            limit = BoundingBoxLimits.GEOMETRIC_PATH_BOUNDS;
+            bottom = graphic.resolve([AnchorPoint.BOTTOM_CENTER_ANCHOR, limit, inner], inner, false)[0];
+            baseline = anchorY(graphic, bottom[0], bottom[1] - raw, true);
+            if (baseline !== null) {
+                // Map both points with the same matrices. Resolving directly
+                // to the anchor parent's space can give a different origin.
+                bottom = anchor.root.resolve([AnchorPoint.BOTTOM_CENTER_ANCHOR, limit, parent], inner, false)[0];
+                return number(baseline - anchorY(anchor.root, bottom[0], bottom[1], true), 'anchorYoffset');
+            }
+        }
+
+        // Use ordinary bounds when the host cannot resolve an inner bounding
+        // box. The parent matrices still provide the effective vertical scale.
+        var item = graphic, flip, frameBounds = bounds(row.frame);
+        scale = anchorY(graphic, 0, 1, false);
+        if (scale === null) {
+            scale = Math.abs(snapshot.transform.verticalScale) / 100;
+            while (valid(item) && kind(item) !== 'Character') {
+                flip = read(item, 'absoluteFlip');
+                if (flip !== undefined && typeof Flip !== 'undefined' &&
+                        (flip === Flip.VERTICAL || flip === read(Flip, 'BOTH') || flip === read(Flip, 'HORIZONTAL_AND_VERTICAL')))
+                    scale = -scale;
+                item = item.parent;
+            }
+        }
+        baseline = raw * Math.abs(scale);
+        if (scale < 0) baseline = frameBounds[2] - frameBounds[0] - baseline;
+        return number(frameBounds[2] - bounds(anchor.root)[2] - baseline, 'anchorYoffset');
+    }
+
+    function applyLayout(row, graphic, snapshot) {
+        var frame = row.frame, anchor;
+        // Applying the original scale may change orientation; restore reflection separately.
+        restoreFlip(graphic, snapshot.transform.absoluteFlip);
+        frame.fit(FitOptions.FRAME_TO_CONTENT);
+        if (snapshot.point) restoreTopLeft(frame, snapshot.point);
+        if (!snapshot.anchor || !snapshot.anchor.alignBaseline) return;
+
+        anchor = anchorOf(frame);
+        snapshot.baselineOffset = measureBaselineOffset(row, graphic, snapshot, anchor);
+        anchor.root.anchoredObjectSettings.anchorYoffset = snapshot.baselineOffset;
+    }
+
+    function capture(row) {
+        var frame = row.frame, anchor = anchorOf(frame), position, state, graphic = concrete(frame.graphics.item(0));
+        var directCell = kind(frame.parent) === 'Cell';
+        if (anchor) {
+            position = anchor.root.anchoredObjectSettings;
+            state = {
+                rootKey: identity(anchor.root), character: identity(anchor.character),
+                position: Number(position.anchoredPosition), x: position.anchorXoffset, y: position.anchorYoffset,
+                alignBaseline: Number(position.anchoredPosition) === Number(AnchorPosition.INLINE_POSITION) &&
+                    ownsAnchor(frame, anchor)
+            };
+        }
+        return {
+            parent: row.parentMatches ? null : identity(frame.parent), layer: identity(frame.itemLayer),
+            // A direct graphic-cell frame stays in the cell's inset rectangle as the table flows.
+            point: anchor || directCell ? null : topLeft(frame), anchor: state, directCell: directCell,
+            crops: captureCrops(frame),
+            transform: saveTransform(graphic),
+            graphicWrap: captureTextWrap(graphic, false),
+            frameWrap: captureTextWrap(frame, true),
+            autoFit: ctx.hostVersion >= 7 ? frame.frameFittingOptions.autoFit : undefined,
+            bounds: bounds(frame).slice(0),
+            destinationGraphicKey: null, mutationStarted: false
+        };
+    }
+
+    function replace(row, snapshot) {
+        ctx.checkSource(row);
+        var frame = row.frame, graphic = currentGraphic(row, snapshot);
+        var output = verifyOutput(row, true), placedKey, placedName;
+        snapshot.mutationStarted = true;
+        if (row.embedded) row.retainOriginal = true;
+        try {
+            // Keep frame fitting deterministic while the new graphic is being placed.
+            if (snapshot.autoFit) frame.frameFittingOptions.autoFit = false;
+            graphic.remove();
+            verifyFrame(row, snapshot);
+            frame.place(output, false);
+            graphic = confirmLink(row, snapshot, false);
+            restoreTransform(graphic, snapshot.transform);
+            applyLayout(row, graphic, snapshot);
+            graphic = confirmLink(row, snapshot, false);
+            if (row.embedded) {
+                verifyOutput(row, true);
+                placedKey = identity(graphic);
+                placedName = String(graphic.itemLink.name);
+                snapshot.destinationGraphicKey = placedKey;
+                snapshot.embeddedName = placedName;
+                graphic.itemLink.unlink();
+                graphic = confirmLink(row, snapshot, true);
+                if (identity(graphic) !== placedKey && String(graphic.itemLink.name) !== placedName)
+                    fail('The embedded equation could not be identified.', 'Не удалось подтвердить новое встроенное изображение.');
+                snapshot.embeddedName = String(graphic.itemLink.name);
+            }
+        } finally {
+            // Restore this preference inside the transaction even if placement failed without creating an Undo step.
+            if (valid(frame)) {
+                try { restoreCrops(frame, snapshot.crops); }
+                finally {
+                    if (snapshot.autoFit !== undefined && frame.frameFittingOptions.autoFit !== snapshot.autoFit)
+                        frame.frameFittingOptions.autoFit = snapshot.autoFit;
+                }
+            }
+        }
+        // The frame retains its script label. Check that no import event has edited it.
+        graphic = confirmLink(row, snapshot, row.embedded);
+        applyTextWrap(graphic, snapshot.graphicWrap, true);
+        snapshot.destinationGraphicKey = identity(graphic);
+        verifyLayout(row.frame, snapshot, graphic);
+    }
+
+    // Report failure outside doScript so a partially performed operation gets its own named Undo step.
+    function transaction(name, operation) {
+        var failure = null;
+        try {
+            app.doScript(function () {
+                try { operation(); }
+                catch (error) { failure = error; }
+            }, ScriptLanguage.JAVASCRIPT, [], UndoModes.ENTIRE_SCRIPT, name);
+        } catch (error) {
+            if (!failure) failure = error;
+        }
+        return failure;
+    }
+
+    function undoNamed(name) {
+        ctx.ensureDocument();
+        if (String(read(doc, 'undoName')) === name) doc.undo();
+    }
+
+    function verifyRestored(row, snapshot) {
+        ctx.checkSource(row);
+        // The source check verifies the old graphic, old link and exact input label.
+        verifyFrame(row, snapshot);
+        var frame = row.frame, anchor, property, restored, graphic = concrete(frame.graphics.item(0));
+        if (snapshot.anchor) {
+            anchor = anchorOf(frame);
+            if (anchor.root.anchoredObjectSettings.anchorYoffset !== snapshot.anchor.y)
+                fail('The original anchor could not be verified.', 'Не удалось проверить исходную привязку.');
+        }
+        applyTextWrap(graphic, snapshot.graphicWrap, false);
+        applyTextWrap(frame, snapshot.frameWrap, false);
+        restored = saveTransform(graphic);
+        for (property in snapshot.transform) {
+            if (snapshot.transform.hasOwnProperty(property) &&
+                String(snapshot.transform[property]) !== String(restored[property]))
+                fail('The original graphic transform could not be verified.',
+                    'Не удалось проверить исходную геометрию изображения.');
+        }
+        var restoredBounds = bounds(frame);
+        var sameBounds = snapshot.directCell ?
+            Math.abs((restoredBounds[2] - restoredBounds[0]) - (snapshot.bounds[2] - snapshot.bounds[0])) <= 0.05 &&
+            Math.abs((restoredBounds[3] - restoredBounds[1]) - (snapshot.bounds[3] - snapshot.bounds[1])) <= 0.05 :
+            String(restoredBounds) === String(snapshot.bounds);
+        if (!sameBounds || String(captureCrops(frame)) !== String(snapshot.crops) ||
+            (snapshot.autoFit !== undefined && frame.frameFittingOptions.autoFit !== snapshot.autoFit))
+            fail('The original frame layout could not be verified.', 'Не удалось проверить исходное оформление фрейма.');
+        row.retainOriginal = false;
+    }
+
+    function installedGraphic(entry) {
+        var row = entry.row, snapshot = entry.snapshot, graphic = confirmLink(row, snapshot, row.embedded);
+        if (identity(graphic) !== snapshot.destinationGraphicKey ||
+            (row.embedded && String(graphic.itemLink.name) !== snapshot.embeddedName))
+            fail('The replacement graphic changed during composition.', 'Новое изображение изменилось во время перекомпоновки.');
+        return graphic;
+    }
+
+    function verifyLayout(frame, snapshot, graphic) {
+        var point, anchor, offset;
+        if (Math.abs(number(graphic.horizontalScale, 'horizontalScale') - snapshot.transform.horizontalScale) > 0.001 ||
+            Math.abs(number(graphic.verticalScale, 'verticalScale') - snapshot.transform.verticalScale) > 0.001)
+            fail('The original graphic scale could not be preserved.', 'Не удалось сохранить исходный масштаб изображения.');
+        if ((snapshot.transform.rotationAngle !== undefined &&
+                Math.abs(number(graphic.rotationAngle, 'rotationAngle') - snapshot.transform.rotationAngle) > 0.001) ||
+            (snapshot.transform.shearAngle !== undefined &&
+                Math.abs(number(graphic.shearAngle, 'shearAngle') - snapshot.transform.shearAngle) > 0.001))
+            fail('The original graphic rotation or shear could not be preserved.',
+                'Не удалось сохранить исходный поворот или наклон изображения.');
+        if (snapshot.transform.absoluteFlip !== undefined &&
+            String(graphic.absoluteFlip) !== String(snapshot.transform.absoluteFlip))
+            fail('The original graphic reflection could not be preserved.', 'Не удалось сохранить отражение изображения.');
+        if (snapshot.autoFit !== undefined && frame.frameFittingOptions.autoFit !== snapshot.autoFit)
+            fail('The original Auto-Fit preference could not be preserved.', 'Не удалось сохранить автоматическую подгонку.');
+        if (String(captureCrops(frame)) !== String(snapshot.crops))
+            fail('The frame fitting crop settings changed.', 'Изменились параметры обрезки фрейма.');
+        if (snapshot.point) {
+            point = topLeft(frame);
+            if (Math.abs(point[0] - snapshot.point[0]) > 0.05 || Math.abs(point[1] - snapshot.point[1]) > 0.05)
+                fail('The original frame position could not be preserved.', 'Не удалось сохранить исходное положение фрейма.');
+        }
+        if (snapshot.anchor && snapshot.anchor.alignBaseline) {
+            anchor = anchorOf(frame);
+            offset = number(anchor.root.anchoredObjectSettings.anchorYoffset, 'anchorYoffset');
+            if (Math.abs(offset - snapshot.baselineOffset) > 0.05)
+                fail('The applied baseline changed.', 'Изменилась применённая базовая линия.');
+        }
+        applyTextWrap(graphic, snapshot.graphicWrap, false);
+        applyTextWrap(frame, snapshot.frameWrap, false);
+        bounds(frame);
+    }
+
+    function verifyApplied(entry) {
+        verifyLayout(entry.row.frame, entry.snapshot, installedGraphic(entry));
+    }
+
+    function finishLayout(entries) {
+        var i, entry;
+        ctx.ensureDocument();
+        doc.recompose();
+        for (i = 0; i < entries.length; i++) {
+            entry = entries[i];
+            verifyApplied(entry);
+            if (!entry.row.embedded) verifyOutput(entry.row, true);
+        }
+    }
+
+    function installedAfterFailure(entry) {
+        try {
+            // Even a failed placement can already have switched this specific link.
+            var row = entry.row, graphic = currentGraphic(row, entry.snapshot), link = graphic.itemLink;
+            if (!valid(link)) return false;
+            if (link.status === LinkStatus.LINK_EMBEDDED) {
+                if (!row.embedded || identity(graphic) !== entry.snapshot.destinationGraphicKey ||
+                    String(link.name) !== entry.snapshot.embeddedName) return false;
+            } else if (!sameFile(link.filePath, row.output.fsName)) return false;
+            row.installedWithoutFinalLayout = true;
+            return true;
+        } catch (ignored) {
+            return false;
+        }
+    }
+
+    function apply(rows) {
+        if (!rows.length) return;
+        var units = [], completed = [], i, row, entry, failure, fatal = null;
+        var phase = tr('Replacing equations', 'Замена формул');
+
+        function setPoints(object, property, documentRequired) {
+            var old = object[property];
+            if (Number(old) === Number(MeasurementUnits.POINTS)) return;
+            units.push({object: object, property: property, old: old, documentRequired: documentRequired});
+            object[property] = MeasurementUnits.POINTS;
+        }
+
+        try {
+            ctx.ensureDocument();
+            if (ctx.hostVersion >= 7) setPoints(app.scriptPreferences, 'measurementUnit', false);
+            setPoints(doc.viewPreferences, 'horizontalMeasurementUnits', true);
+            setPoints(doc.viewPreferences, 'verticalMeasurementUnits', true);
+            for (i = 0; i < rows.length; i++) {
+                row = rows[i];
+                if (ctx.progress) ctx.progress(phase, i, rows.length, row.output.fsName, false);
+                if (ctx.cancelled()) break;
+                try {
+                    ctx.checkSource(row, true);
+                    entry = {row: row, snapshot: capture(row), name: title + ' [' + ctx.requestId + ':' + (i + 1) + ']'};
+                } catch (error) {
+                    ctx.error(row, message(error), english(error));
+                    try { ctx.ensureDocument(); }
+                    catch (documentError) { fatal = documentError; break; }
+                    continue;
+                }
+                failure = transaction(entry.name, function () { replace(entry.row, entry.snapshot); });
+                if (!failure) {
+                    completed.push(entry);
+                    continue;
+                }
+                ctx.error(row, message(failure), english(failure));
+                try {
+                    ctx.ensureDocument();
+                    if (entry.snapshot.mutationStarted) {
+                        undoNamed(entry.name);
+                        verifyRestored(entry.row, entry.snapshot);
+                    }
+                } catch (error) {
+                    ctx.error(row, tr('Could not verify rollback: ', 'Не удалось проверить откат: ') + message(error),
+                        'Could not verify rollback: ' + english(error));
+                    installedAfterFailure(entry);
+                    fatal = error;
+                    break;
+                }
+            }
+
+            if (fatal) {
+                for (i = 0; i < completed.length; i++) {
+                    entry = completed[i];
+                    if (installedAfterFailure(entry)) {
+                        ctx.error(entry.row, tr('The new graphic is installed. Final layout is incomplete.',
+                            'Новая графика установлена. Итоговое оформление не завершено.'),
+                            'The new graphic is installed. Final layout is incomplete.');
+                    } else {
+                        ctx.error(entry.row, tr('The replacement batch stopped before final layout.',
+                            'Обработка остановилась до завершения итогового оформления.'),
+                            'The replacement batch stopped before final layout.');
+                    }
+                }
+                return;
+            }
+            if (!completed.length) return;
+            var finalName = title + ' [' + ctx.requestId + ':layout]';
+            failure = transaction(finalName, function () { finishLayout(completed); });
+            if (failure) {
+                try {
+                    // Recompose itself can put a partial layout step on the Undo stack.
+                    undoNamed(finalName);
+                } catch (error) {
+                    fatal = error;
+                }
+                for (i = completed.length - 1; i >= 0; i--) {
+                    entry = completed[i];
+                    var rollbackError = fatal;
+                    try {
+                        undoNamed(entry.name);
+                        verifyRestored(entry.row, entry.snapshot);
+                    } catch (error) {
+                        rollbackError = error;
+                    }
+                    var incomplete = rollbackError && installedAfterFailure(entry);
+                    ctx.error(entry.row, tr('Final layout failed: ', 'Ошибка итогового оформления: ') + message(failure) +
+                        (rollbackError ? '\n' + tr('Could not verify rollback: ', 'Не удалось проверить откат: ') + message(rollbackError) : '') +
+                        (incomplete ? '\n' + tr('The new graphic is installed.', 'Новая графика установлена.') : ''),
+                        'Final layout failed: ' + english(failure) +
+                        (rollbackError ? '\nCould not verify rollback: ' + english(rollbackError) : '') +
+                        (incomplete ? '\nThe new graphic is installed.' : ''));
+                }
+                return;
+            }
+            for (i = 0; i < completed.length; i++) {
+                entry = completed[i];
+                entry.row.retainOriginal = false;
+                if (entry.snapshot.anchor && !entry.snapshot.anchor.alignBaseline) {
+                    ctx.warn(entry.row, tr('Existing anchor offsets and character formatting were preserved.',
+                        'Сохранены исходные сдвиги привязки и оформление её символа.'),
+                        'Existing anchor offsets and character formatting were preserved.');
+                }
+                ctx.success(entry.row);
+            }
+        } finally {
+            for (i = units.length - 1; i >= 0; i--) {
+                try {
+                    if (units[i].documentRequired) ctx.ensureDocument();
+                    units[i].object[units[i].property] = units[i].old;
+                } catch (error) {
+                    ctx.warn(rows[0], tr('Cannot restore a measurement preference: ',
+                        'Не удалось восстановить единицы измерения: ') + message(error),
+                        'Cannot restore a measurement preference: ' + english(error));
+                }
+            }
+        }
+    }
+
+    return {apply: apply};
+}

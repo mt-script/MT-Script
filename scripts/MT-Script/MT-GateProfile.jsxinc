@@ -1,0 +1,166 @@
+﻿/**
+ * Общая проверка для команд, работающих с локальным шлюзом MTGateCC.
+ * Вызывается до работы с протоколом и блокировкой, в том числе из COM callback.
+ * Возвращает true для штатной установки в профиле InDesign, false для внешней папки.
+ */
+function MTRequireGateProfile(scriptFile, hostVersion, localize, allowUnconfigured) {
+    var source = MTGatePathKey(scriptFile.parent);
+    var host = MTGateVersionParts(hostVersion);
+    var windowsProfile = /^(.*\/AppData\/Roaming\/Adobe\/InDesign)\/(Version [0-9]+\.[0-9]+)(?:\/|$)/i;
+    var macProfile = /^(.*\/Library\/Preferences\/Adobe InDesign)\/(Version [0-9]+\.[0-9]+)(?:\/|$)/i;
+    var pathProfile = File.fs === 'Windows' ? windowsProfile : macProfile;
+    var home = File.fs === 'Windows' ?
+        new Folder(Folder.userData.fullName + '/Adobe/InDesign') :
+        new Folder('~/Library/Preferences/Adobe InDesign');
+    var root = MTGatePathKey(home);
+    var matches = profileIn(source);
+    var version;
+
+    if (!host) fail('Unable to identify the running InDesign version.',
+        'Не удалось определить версию запущенного InDesign.');
+    if (matches) {
+        version = MTGateVersionParts(matches[2].substring(8));
+        // Обновления CC используют тот же профиль. У CS5 и CS5.5 каталоги разные.
+        if (matches[1] !== root || !sameVersion(host, version)) foreign();
+        var scriptsFolder;
+        try {
+            scriptsFolder = app.scriptPreferences.scriptsFolder;
+        } catch (ignoredScriptsFolder) {}
+        var current = scriptsFolder && profileIn(MTGatePathKey(scriptsFolder));
+        if (!current) fail('Unable to identify the Scripts folder of the running InDesign.',
+            'Не удалось определить папку Scripts запущенного InDesign.');
+        if (current[1] !== matches[1] || current[2] !== matches[2] || current[3] !== matches[3]) foreign();
+        return true;
+    }
+
+    // Во внешнем каталоге имя папки не указывает на версию. Владелец шлюза
+    // определяется по единственному ProgID в его локальном IDVersions.ini.
+    var configuration = new File(scriptFile.parent.fullName + '/MTGateCC/IDVersions.ini');
+    var progID = MTReadGateActiveProgID(configuration);
+    var configured = MTGateProgIDMatches(progID, hostVersion);
+    if (configured === true || (allowUnconfigured && configured === null)) return false;
+    fail('The external MTGateCC folder must have an [ActiveVersion] for this InDesign version: ',
+        'Во внешнем комплекте MTGateCC в [ActiveVersion] должна быть указана текущая версия InDesign: ',
+        configuration.fsName);
+
+    function profileIn(path) {
+        var match, remainder;
+        if (path.indexOf(root + '/') === 0) {
+            remainder = path.substring(root.length + 1);
+            match = /^(Version [0-9]+\.[0-9]+)(?:\/|$)/i.exec(remainder);
+            if (match) match = [match[0], root, match[1]];
+        }
+        if (!match) match = pathProfile.exec(path);
+        if (!match) return null;
+        var tail = path.substring(match[1].length + match[2].length + 2);
+        var locale = /^([a-z]{2,3}_[a-z]{2,3})(?:\/|$)/i.exec(tail);
+        return [path, match[1], match[2], locale ? locale[1] : ''];
+    }
+
+    function sameVersion(a, b) {
+        return b && a[0] === b[0] && (a[0] !== 7 || a[1] === b[1]);
+    }
+
+    function foreign() {
+        fail('This MT-Script copy belongs to another InDesign profile. Run the command from the Scripts panel of this version.',
+            'Эта копия MT-Script принадлежит другому профилю InDesign. Запустите команду из панели «Сценарии» текущей версии.');
+    }
+
+    function fail(english, russian, detail) {
+        throw Error(localize(english, russian) + (detail || '') +
+            '\nHostVersion=' + hostVersion + '\nScriptPath=' + scriptFile.fsName);
+    }
+}
+
+
+function MTGatePathKey(fileOrFolder) {
+    var path = String(fileOrFolder.fsName).replace(/\\/g, '/').replace(/\/+$/, '');
+    return File.fs === 'Windows' ? path.toLowerCase() : path;
+}
+
+
+/** Один движок может обслуживать несколько копий MT-Script в одном InDesign. */
+function MTGateSessionKey(scriptFile) {
+    return '__MTEditEqAsyncV1/' + MTGatePathKey(new File(scriptFile).parent);
+}
+
+
+function MTGateVersionParts(version) {
+    var match = /^([0-9]+)\.([0-9]+)(?:\.[0-9]+)*$/.exec(String(version));
+    return match ? [Number(match[1]), Number(match[2])] : null;
+}
+
+
+/** true/false для известных ProgID установщика, null для неопределённой версии. */
+function MTGateProgIDMatches(progID, hostVersion) {
+    var host = MTGateVersionParts(hostVersion);
+    var suffix = /^InDesign\.Application\.(.+)$/i.exec(progID);
+    if (!host || !suffix) return null;
+    var legacy = {
+        'CS4': [6, 0],
+        'CS5': [7, 0],
+        'CS5.5': [7, 5],
+        'CS6': [8, 0],
+        'CC': [9, 0],
+        'CC.2014': [10, 0],
+        'CC.2015': [11, 0],
+        'CC.2017': [12, 0],
+        'CC.2018': [13, 0],
+        'CC.2019': [14, 0]
+    };
+    var key = suffix[1].toUpperCase();
+    var target = legacy[key];
+    if (!target && /^20[2-9][0-9]$/.test(key)) target = [Number(key) - 2005, 0];
+    if (!target) return null;
+    return target[0] === host[0] && (target[0] !== 7 || target[1] === host[1]);
+}
+
+
+/** Читает только секцию маршрута. Рабочие INI не открываются при отказе. */
+function MTReadGateActiveProgID(file) {
+    var limit = 4 * 1024 * 1024;
+    if (!file.exists || !file.length || file.length > limit) return '';
+    var raw;
+    file.encoding = 'BINARY';
+    if (!file.open('r')) return '';
+    try {
+        file.encoding = 'BINARY';
+        if (!file.seek(0, 0)) return '';
+        raw = file.read(limit + 1);
+        if (file.error || raw.length !== file.length || raw.length > limit) return '';
+    } finally {
+        file.close();
+    }
+
+    var bom = raw.substring(0, 2);
+    if (bom === '\xFF\xFE' || bom === '\xFE\xFF') {
+        if (raw.length % 2) return '';
+        var little = bom === '\xFF\xFE', units = [], i;
+        for (i = 2; i < raw.length; i += 2) {
+            units.push(String.fromCharCode(little ?
+                raw.charCodeAt(i) + raw.charCodeAt(i + 1) * 256 :
+                raw.charCodeAt(i) * 256 + raw.charCodeAt(i + 1)));
+        }
+        raw = units.join('');
+    } else if (raw.substring(0, 3) === '\xEF\xBB\xBF') {
+        raw = raw.substring(3);
+    }
+    if (/\x00/.test(raw)) return '';
+    var lines = raw.split(/\r\n|\r|\n/), inActive = false, foundSection = false;
+    var progID = '', line, section, entry, index;
+    for (index = 0; index < lines.length; index++) {
+        line = lines[index].replace(/^\s+|\s+$/g, '');
+        if (!line || /^[;#]/.test(line)) continue;
+        section = /^\[([^\]]+)\]\s*(?:[;#].*)?$/.exec(line);
+        if (section) {
+            inActive = /^\s*ActiveVersion\s*$/i.test(section[1]);
+            if (inActive && foundSection) return '';
+            if (inActive) foundSection = true;
+        } else if (inActive) {
+            entry = /^[^=]+?=\s*(InDesign\.Application\.[A-Z0-9.]+)\s*$/i.exec(line);
+            if (!entry || progID) return '';
+            progID = entry[1];
+        }
+    }
+    return progID;
+}

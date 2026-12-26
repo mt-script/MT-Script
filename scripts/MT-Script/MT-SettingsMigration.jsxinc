@@ -1,0 +1,68 @@
+﻿/*
+ * Local publication settings only. Evaluates to a function for $.evalFile.
+ * The caller supplies the kit folder even when MT-Start runs in Startup Scripts.
+ */
+(function MTLocalSettingsFile(folder, scriptFolder, russian, sourceDocument) {
+    var root = folder.fullName + '/', target = root + 'mtscript.ini';
+    var current = new File(target);
+    if (current.exists) return current;
+
+    // Both spellings were used by earlier releases on case-sensitive volumes.
+    var old = new File(root + 'mt-script.ini');
+    if (!old.exists && !old.alias) old = new File(root + 'MT-Script.ini');
+    if (!old.exists && !old.alias) return current;
+
+    function folderKey(value) {
+        var actual = value && value.alias ? value.resolve() : value;
+        if (!actual) return '';
+        var key = String(actual.fsName).replace(/\\/g, '/').replace(/\/+$/, '');
+        return File.fs === 'Windows' ? key.toLowerCase() : key;
+    }
+
+    var source = old.fsName;
+    function fail(detail) {
+        var suffix = '\n' + source + (detail ? '\n' + detail : '');
+        var en = 'Cannot rename the local settings file to mtscript.ini.' + suffix;
+        var ru = 'Не удалось переименовать локальный файл настроек в mtscript.ini.' + suffix;
+        var error = Error(russian ? ru : en);
+        error.mtEnglish = en;
+        error.mtBatchFailure = true;
+        throw error;
+    }
+
+    // Some standalone commands have no preceding CS4 document-name check.
+    if (sourceDocument && app.documents.length > 1) {
+        var version = parseFloat(app.version);
+        if (version >= 6 && version < 7) {
+            var name = String(sourceDocument.name), matches = 0, i, other;
+            if (File.fs === 'Windows') name = name.toLowerCase();
+            for (i = 0; i < app.documents.length; i++) {
+                other = String(app.documents.item(i).name);
+                if (File.fs === 'Windows') other = other.toLowerCase();
+                if (other === name) matches++;
+            }
+            if (matches !== 1) fail(russian ? 'Закройте другую публикацию с тем же именем.' :
+                'Close the other open publication with the same name.');
+        }
+    }
+
+    // Never move a kit INI, follow a shortcut or replace a directory.
+    var localKey = folderKey(folder), kitKey = folderKey(scriptFolder);
+    if (!localKey || !kitKey || localKey === kitKey)
+        fail(russian ? 'Проверьте папки публикации и скриптов.' : 'Check the publication and script folders.');
+    if (old.alias || current.alias || new Folder(target).exists)
+        fail(russian ? 'Проверьте ярлыки и имена папок.' : 'Check for shortcuts or a folder with the same name.');
+
+    // File.rename may change the File object's path. Use a fresh destination.
+    current = new File(target);
+    if (current.exists) return current;
+    var reason = '';
+    try {
+        if (!old.rename('mtscript.ini')) reason = old.error;
+    } catch (renameError) {
+        reason = String(renameError);
+    }
+    current = new File(target);
+    if (!current.exists || current.alias) fail(reason);
+    return current;
+});

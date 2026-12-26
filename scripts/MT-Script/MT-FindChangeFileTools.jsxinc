@@ -1,0 +1,360 @@
+/* FindChange protocol-1 client. MTEF stays inside MTFileTools; only paths,
+   settings and small operation results cross this connection. */
+(function () {
+    var MAX_FRAME = 32 * 1024 * 1024, MAX_REPLY = MAX_FRAME, BLOCK = 8192;
+    var STARTUP_TIMEOUT_MS = 15000;
+    var protocolMessagesRU = {
+        UTF8_REQUEST: 'Данные запроса содержат недопустимый символ Unicode.',
+        JSON_REQUEST: 'Не удалось сформировать запрос в формате JSON.',
+        UTF8_REPLY: 'Ответ MTFileTools содержит недопустимые данные UTF-8.',
+        JSON_REPLY: 'MTFileTools вернул некорректный ответ в формате JSON.'
+    };
+    function own(object, name) { return Object.prototype.hasOwnProperty.call(object, name); }
+    function failure(code, message) {
+        var error = new Error('MTFileTools [' + code + ']: ' + message);
+        error.mtftCode = code; return error;
+    }
+    function utf8Encode(text) {
+        var parts = [], block = '', i, n, second;
+        for (i = 0; i < text.length; i++) {
+            n = text.charCodeAt(i);
+            if (n >= 0xD800 && n <= 0xDBFF) {
+                second = text.charCodeAt(++i);
+                if (!(second >= 0xDC00 && second <= 0xDFFF)) throw failure('UTF8_REQUEST', 'Unpaired Unicode surrogate');
+                n = 0x10000 + ((n - 0xD800) << 10) + second - 0xDC00;
+            } else if (n >= 0xDC00 && n <= 0xDFFF) throw failure('UTF8_REQUEST', 'Unpaired Unicode surrogate');
+            if (n < 0x80) block += String.fromCharCode(n);
+            else if (n < 0x800) block += String.fromCharCode(0xC0 | (n >> 6), 0x80 | (n & 63));
+            else if (n < 0x10000) block += String.fromCharCode(0xE0 | (n >> 12), 0x80 | ((n >> 6) & 63), 0x80 | (n & 63));
+            else block += String.fromCharCode(0xF0 | (n >> 18), 0x80 | ((n >> 12) & 63), 0x80 | ((n >> 6) & 63), 0x80 | (n & 63));
+            if (block.length >= BLOCK) { parts.push(block); block = ''; }
+        }
+        parts.push(block); return parts.join('');
+    }
+    function utf8Decode(bytes, code) {
+        var parts = [], block = '', i = 0, n, first, extra, minimum, j, next;
+        function bad() { throw failure(code || 'UTF8_REPLY', 'Invalid UTF-8 data'); }
+        while (i < bytes.length) {
+            first = bytes.charCodeAt(i++);
+            if (first < 0x80) { n = first; extra = 0; minimum = 0; }
+            else if (first >= 0xC2 && first <= 0xDF) { n = first & 31; extra = 1; minimum = 0x80; }
+            else if (first >= 0xE0 && first <= 0xEF) { n = first & 15; extra = 2; minimum = 0x800; }
+            else if (first >= 0xF0 && first <= 0xF4) { n = first & 7; extra = 3; minimum = 0x10000; }
+            else bad();
+            if (i + extra > bytes.length) bad();
+            for (j = 0; j < extra; j++) { next = bytes.charCodeAt(i++); if (next < 0x80 || next > 0xBF) bad(); n = (n << 6) | (next & 63); }
+            if (n < minimum || n > 0x10FFFF || (n >= 0xD800 && n <= 0xDFFF)) bad();
+            if (n < 0x10000) block += String.fromCharCode(n);
+            else { n -= 0x10000; block += String.fromCharCode(0xD800 + (n >> 10), 0xDC00 + (n & 1023)); }
+            if (block.length >= BLOCK) { parts.push(block); block = ''; }
+        }
+        parts.push(block); return parts.join('');
+    }
+    function quote(text) {
+        return '"' + String(text).replace(/["\\\x00-\x1F]/g, function (c) {
+            if (c === '"' || c === '\\') return '\\' + c;
+            return '\\u' + ('0000' + c.charCodeAt(0).toString(16)).slice(-4);
+        }) + '"';
+    }
+    function stringify(value, depth) {
+        var out = [], i, name;
+        depth = depth || 0;
+        if (depth > 32) throw failure('JSON_REQUEST', 'JSON nesting limit exceeded');
+        if (value === null) return 'null';
+        if (typeof value === 'string') return quote(value);
+        if (typeof value === 'boolean') return value ? 'true' : 'false';
+        if (typeof value === 'number' && isFinite(value)) return String(value);
+        if (value instanceof Array) {
+            for (i = 0; i < value.length; i++) out.push(stringify(value[i], depth + 1));
+            return '[' + out.join(',') + ']';
+        }
+        if (value && typeof value === 'object') {
+            for (name in value) if (own(value, name)) out.push(quote(name) + ':' + stringify(value[name], depth + 1));
+            return '{' + out.join(',') + '}';
+        }
+        throw failure('JSON_REQUEST', 'Unsupported JSON value');
+    }
+    function sameJSON(a, b) {
+        if (a === b) return true;
+        if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+        var array = a instanceof Array, key;
+        if (array !== (b instanceof Array)) return false;
+        if (array) {
+            if (a.length !== b.length) return false;
+            for (var i = 0; i < a.length; i++) if (!sameJSON(a[i], b[i])) return false;
+            return true;
+        }
+        for (key in a) if (own(a, key) && (!own(b, key) || !sameJSON(a[key], b[key]))) return false;
+        for (key in b) if (own(b, key) && !own(a, key)) return false;
+        return true;
+    }
+    // A strict parser is used because ExtendScript installations need not have
+    // JSON.parse. Never evaluate a reply as JavaScript.
+    function parseJSON(text) {
+        var at = 0, tokens = 0;
+        function bad() { throw failure('JSON_REPLY', 'Invalid JSON reply at character ' + at); }
+        function space() { while (at < text.length && /[ \t\r\n]/.test(text.charAt(at))) at++; }
+        function string() {
+            var out = '', c, h, n;
+            if (text.charAt(at++) !== '"') bad();
+            while (at < text.length) {
+                c = text.charAt(at++);
+                if (c === '"') return out;
+                if (c === '\\') {
+                    c = text.charAt(at++);
+                    if (c === '"' || c === '\\' || c === '/') out += c;
+                    else if (c === 'b') out += '\b'; else if (c === 'f') out += '\f';
+                    else if (c === 'n') out += '\n'; else if (c === 'r') out += '\r'; else if (c === 't') out += '\t';
+                    else if (c === 'u') { h = text.substr(at, 4); if (!/^[0-9A-Fa-f]{4}$/.test(h)) bad(); n = parseInt(h, 16); at += 4; out += String.fromCharCode(n); }
+                    else bad();
+                } else { if (c.charCodeAt(0) < 32) bad(); out += c; }
+            }
+            bad();
+        }
+        function value(depth) {
+            var c, out, key, seen, m;
+            if (depth > 32 || ++tokens > 50000) bad();
+            space(); c = text.charAt(at);
+            if (c === '"') return string();
+            if (c === '[') {
+                at++; out = []; space(); if (text.charAt(at) === ']') { at++; return out; }
+                while (true) { out.push(value(depth + 1)); space(); c = text.charAt(at++); if (c === ']') return out; if (c !== ',') bad(); }
+            }
+            if (c === '{') {
+                at++; out = {}; seen = {}; space(); if (text.charAt(at) === '}') { at++; return out; }
+                while (true) {
+                    space(); if (text.charAt(at) !== '"') bad(); key = string();
+                    if (key === '__proto__' || key === 'constructor' || key === 'prototype' || own(seen, '$' + key)) bad();
+                    seen['$' + key] = true; space(); if (text.charAt(at++) !== ':') bad();
+                    out[key] = value(depth + 1); space(); c = text.charAt(at++); if (c === '}') return out; if (c !== ',') bad();
+                }
+            }
+            if (text.substr(at, 4) === 'true') { at += 4; return true; }
+            if (text.substr(at, 5) === 'false') { at += 5; return false; }
+            if (text.substr(at, 4) === 'null') { at += 4; return null; }
+            m = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/.exec(text.substring(at));
+            if (!m) bad(); at += m[0].length; out = Number(m[0]); if (!isFinite(out)) bad(); return out;
+        }
+        var result = value(0); space(); if (at !== text.length) bad(); return result;
+    }
+    function createAdapter(scriptFile, publicationFolder, stageRequestId, language) {
+        var script = new File(String(scriptFile).replace(/%/g, '%25'));
+        var scriptFolder = script.parent;
+        var settingsReader, sequence = 0, russian = /^(ru|Russian)$/i.test(String(language));
+        function localizeFailure(error, en, ru) {
+            error.mtUiMessage = 'MTFileTools [' + error.mtftCode + ']: ' + (russian ? ru : en);
+            return error;
+        }
+        function transportFailure(code, en, ru) {
+            return localizeFailure(failure(code, en), en, ru);
+        }
+        function readConfig() {
+            if (!settingsReader) {
+                var helper = new File(scriptFolder.fullName + '/MT-FileTools.jsxinc');
+                if (!helper.exists) throw transportFailure('CONFIG_READ', 'Missing ' + helper.fsName,
+                    'Не найден файл ' + helper.fsName);
+                var factory = $.evalFile(helper);
+                if (!factory || typeof factory.readConfiguration !== 'function')
+                    throw transportFailure('CONFIG_READ', 'Install the matching MT-FileTools.jsxinc.',
+                        'Установите соответствующую версию MT-FileTools.jsxinc.');
+                settingsReader = factory.readConfiguration;
+            }
+            return settingsReader(script.fullName, language);
+        }
+        function connect(c) {
+            var socket, exe, deadline, current;
+            function open() {
+                var candidate = new Socket(), timeout = Math.ceil(c.timeoutMs / 1000);
+                candidate.timeout = Math.min(timeout, 2);
+                try { if (candidate.open(c.host + ':' + c.port, 'BINARY')) { candidate.timeout = timeout; return candidate; } }
+                catch (ignored) {}
+                try { candidate.close(); } catch (ignoredClose) {} return null;
+            }
+            socket = open();
+            if (socket) return socket;
+            // Launch only before sending any operation bytes.
+            if (!c.launchLocal) throw transportFailure('CONNECT', 'Cannot connect to ' + c.host + ':' + c.port,
+                'Не удалось подключиться к ' + c.host + ':' + c.port);
+            exe = new File(c.exe.replace(/%/g, '%25'));
+            if (!exe.exists || !exe.execute()) throw transportFailure('START_FAILED',
+                'Cannot start MTFileTools: ' + exe.fsName, 'Не удалось запустить MTFileTools: ' + exe.fsName);
+            deadline = new Date().getTime() + STARTUP_TIMEOUT_MS;
+            do {
+                $.sleep(100);
+                current = readConfig();
+                c.host = current.host;
+                c.port = current.port;
+                c.timeoutMs = current.timeoutMs;
+                socket = open();
+                if (socket) return socket;
+            } while (new Date().getTime() < deadline);
+            throw transportFailure('CONNECT', 'MTFileTools did not become available at ' + c.host + ':' + c.port,
+                'MTFileTools не начал принимать подключения по адресу ' + c.host + ':' + c.port);
+        }
+        function serverError(info) {
+            var code = info && typeof info.code === 'string' ? info.code : 'SERVER_STATE';
+            var message = info && typeof info.message === 'string' ? info.message : '';
+            var error = failure(code, message || 'Operation failed');
+            if (code === 'LICENSE_PENDING') {
+                localizeFailure(error, 'Initial license verification is still running. Please retry once it finishes.',
+                    'Первичная проверка лицензии ещё выполняется. Повторите операцию после её завершения.');
+            } else if (code === 'CLIENT_SESSION') {
+                localizeFailure(error, 'MTFileTools could not verify a matching Windows account and session. Check its address and port.',
+                    'MTFileTools не подтвердил совпадение пользователя и сеанса Windows. Проверьте его адрес и порт.');
+            } else if (code === 'UNKNOWN_OPERATION') {
+                localizeFailure(error, 'Update MTFileTools to a build with Find/Change support.',
+                    'Обновите MTFileTools до сборки с поддержкой поиска и замены в формулах.');
+            } else if (!message) {
+                localizeFailure(error, 'The operation failed.', 'Не удалось выполнить операцию.');
+            }
+            error.mtftDefinitive = !!(info && info.mayHaveWritten === false) || /^(LICENSE_PENDING|SERVICE_DISABLED|CLIENT_SESSION|UNKNOWN_OPERATION|INVALID_PROTOCOL|TOO_MANY_ITEMS|QUEUE_FULL|SERVER_BUSY|SERVER_STOPPING|FINDCHANGE_SETTINGS)$/.test(code);
+            error.mtftUncertain = !!(info && info.mayHaveWritten === true);
+            return error;
+        }
+        function integer(value) { return typeof value === 'number' && isFinite(value) && value >= 0 && value === Math.floor(value); }
+        function hash(value) { return typeof value === 'string' && /^[0-9a-f]{64}$/i.test(value); }
+        function protocol(message) {
+            throw transportFailure('PROTOCOL', message, 'MTFileTools вернул ответ, не соответствующий протоколу Find/Change.');
+        }
+        function verifiedPlanInput(returned, requested) {
+            if (returned === undefined || requested === undefined) protocol('Invalid advanced plan');
+            // Sharing the request's immutable value is safe when its serialized order also matches.
+            if (stringify(returned) === stringify(requested)) return requested;
+            if (!sameJSON(returned, requested)) protocol('Invalid advanced plan');
+            return returned;
+        }
+        function validateResult(operation, item, result) {
+            var i, row, seen = {};
+            if (operation === 'findChangeCatalog') {
+                if (result.version !== 'fc-advanced-1' || !(result.templates instanceof Array) || !(result.transforms instanceof Array)) protocol('Invalid advanced catalog');
+                for (i = 0; i < result.templates.length; i++) {
+                    row = result.templates[i];
+                    if (!row || typeof row.id !== 'string' || typeof row.label !== 'string' || !(row.slots instanceof Array) || own(seen, '$' + row.id)) protocol('Invalid template catalog');
+                    seen['$' + row.id] = true;
+                }
+                seen = {};
+                for (i = 0; i < result.transforms.length; i++) {
+                    row = result.transforms[i];
+                    if (!row || typeof row.id !== 'string' || typeof row.label !== 'string' || !(typeof row.source === 'string' || row.source instanceof Array) || typeof row.targetLabel !== 'string' || typeof row.meaningChange !== 'boolean' || own(seen, '$' + row.id)) protocol('Invalid transform catalog');
+                    seen['$' + row.id] = true;
+                }
+                return;
+            }
+            if (!hash(result.fingerprint)) protocol('Invalid MTEF fingerprint');
+            if (operation === 'findChangeFind') {
+                if (typeof result.extension !== 'string' || !/^(eps|wmf|gif)$/.test(result.extension) || typeof result.found !== 'boolean' || !integer(result.matches)) protocol('Invalid FindChange find result');
+                return;
+            }
+            if (operation === 'findChangeInspect' || operation === 'findChangeQuery') {
+                if (result.version !== 'fc-advanced-1' || !(result.rows instanceof Array) || result.rows.length > 200 || !integer(result.total) || !integer(result.matches) || typeof result.found !== 'boolean' || !(result.nextOffset === null || integer(result.nextOffset))) protocol('Invalid advanced page');
+                if (result.rows.length > result.total || (result.nextOffset !== null && (result.nextOffset <= item.offset || result.nextOffset >= result.total))) protocol('Invalid advanced paging');
+                for (i = 0; i < result.rows.length; i++) {
+                    row = result.rows[i];
+                    if (!row || typeof row.ref !== 'string' || !integer(row.index) || row.ref !== result.fingerprint + ':' + row.index || !/^(character|template|slot)$/.test(row.kind) || typeof row.label !== 'string' || typeof row.path !== 'string' || typeof row.editable !== 'boolean' || !/^(confirmed|suspect|ordinary|service)$/.test(row.category) || own(seen, '$' + row.ref)) protocol('Invalid advanced record');
+                    seen['$' + row.ref] = true;
+                }
+                return;
+            }
+            if (operation === 'findChangePlan') {
+                if (result.fingerprint !== item.expectedMTEFSHA256 || typeof result.changed !== 'boolean' || !result.plan || typeof result.plan !== 'object' || result.plan instanceof Array || !hash(result.planHash) || !(result.changes instanceof Array) || result.plan.version !== 'fc-advanced-1' || result.plan.sourceHash !== item.expectedMTEFSHA256) protocol('Invalid advanced plan');
+                result.plan.settings = verifiedPlanInput(result.plan.settings, item.settings);
+                result.plan.action = verifiedPlanInput(result.plan.action, item.action);
+                return;
+            }
+            if (operation !== 'findChangeApply' && operation !== 'findChangeApplyPlan') protocol('Unknown client operation');
+            if (typeof result.changed !== 'boolean' || !integer(result.matches) || !integer(result.replacements) || !integer(result.colorConversions) || (result.changed && result.mtefPath !== item.outputPath) || (!result.changed && result.mtefPath !== undefined)) protocol('Invalid FindChange apply result');
+            if (result.fingerprint !== item.expectedMTEFSHA256) protocol('Apply fingerprint mismatch');
+        }
+        function call(operation, item) {
+            var requestId = 'findchange-' + new Date().getTime() + '-' + (++sequence) + '-' + Math.floor(Math.random() * 2147483647);
+            var request = {protocol:1, requestId:requestId, op:operation, publicationFolder:String(publicationFolder), items:[item]};
+            var applying = operation === 'findChangeApply' || operation === 'findChangeApplyPlan';
+            // requestId identifies this RPC. stageRequestId identifies the parent MTGate
+            // batch, which may issue several independent writing calls into one folder.
+            if (applying && stageRequestId) request.stageRequestId = stageRequestId;
+            var bytes, socket = null, sent = false, config, deadline, header, length, reply, result, offset;
+            function readExact(count) {
+                var parts = [], countRead = 0, chunk, remaining;
+                while (countRead < count) {
+                    remaining = deadline - new Date().getTime();
+                    if (remaining <= 0) throw transportFailure('TIMEOUT', 'Reply deadline exceeded',
+                        'Истекло время ожидания ответа.');
+                    socket.timeout = Math.max(1, Math.ceil(Math.min(remaining, config.timeoutMs) / 1000));
+                    chunk = socket.read(Math.min(BLOCK, count - countRead));
+                    if (typeof chunk !== 'string' || !chunk.length) {
+                        if (socket.connected) throw transportFailure('TIMEOUT', 'Incomplete reply',
+                            'Истекло время ожидания полного ответа MTFileTools.');
+                        throw transportFailure('DISCONNECTED', 'Incomplete reply',
+                            'Соединение прервалось до получения полного ответа MTFileTools.');
+                    }
+                    if (chunk.length > count - countRead) throw transportFailure('FRAME',
+                        'Reply exceeds declared frame length', 'Ответ превышает заявленную длину.');
+                    parts.push(chunk); countRead += chunk.length;
+                    if (new Date().getTime() > deadline) throw transportFailure('TIMEOUT', 'Reply deadline exceeded',
+                        'Истекло время ожидания ответа.');
+                }
+                return parts.join('');
+            }
+            try {
+                bytes = utf8Encode(stringify(request));
+                if (!bytes.length || bytes.length > MAX_FRAME) throw transportFailure('FRAME_LIMIT',
+                    'Request exceeds frame limit', 'Запрос превышает допустимый размер.');
+                config = readConfig();
+                socket = connect(config); deadline = new Date().getTime() + config.timeoutMs;
+                length = bytes.length;
+                // MTFT.Server.ReadFrame/SendReply use a BIG-endian byte count.
+                header = String.fromCharCode((length >>> 24) & 255, (length >>> 16) & 255, (length >>> 8) & 255, length & 255);
+                sent = true;
+                if (!socket.write(header)) throw transportFailure('WRITE', 'Cannot write request header',
+                    'Не удалось отправить заголовок запроса.');
+                for (offset = 0; offset < bytes.length; offset += BLOCK) {
+                    if (new Date().getTime() >= deadline) throw transportFailure('TIMEOUT', 'Request deadline exceeded',
+                        'Истекло время отправки запроса.');
+                    if (!socket.write(bytes.substr(offset, BLOCK))) throw transportFailure('WRITE', 'Cannot write request body',
+                        'Не удалось отправить данные запроса.');
+                }
+                bytes = request = null;
+                header = readExact(4); length = header.charCodeAt(0) * 16777216 + header.charCodeAt(1) * 65536 + header.charCodeAt(2) * 256 + header.charCodeAt(3);
+                if (!length || length > MAX_REPLY) throw transportFailure('FRAME_LIMIT',
+                    'Unexpected FindChange reply length', 'Недопустимая длина ответа MTFileTools.');
+                bytes = readExact(length); reply = parseJSON(utf8Decode(bytes)); bytes = null;
+                if (!reply || reply.protocol !== 1 || reply.requestId !== requestId || typeof reply.ok !== 'boolean')
+                    protocol('Reply envelope mismatch');
+                if (!reply.ok) throw serverError(reply.error);
+                if (!(reply.results instanceof Array) || reply.results.length !== 1)
+                    throw transportFailure('RESULT_COUNT', 'Expected one operation result', 'Ожидался один результат операции.');
+                result = reply.results[0];
+                if (!result || result.id !== item.id || result.path !== item.path || typeof result.ok !== 'boolean')
+                    throw transportFailure('RESULT_ID', 'Result identity mismatch', 'Результат не соответствует запрошенной формуле.');
+                if (!result.ok) throw serverError(result.error);
+                validateResult(operation, item, result);
+                return result;
+            } catch (error) {
+                if (applying && sent && !error.mtftDefinitive) error.mtftUncertain = true;
+                if (!error.mtftCode) {
+                    var wrapped = transportFailure('DISCONNECTED', String(error.message || error),
+                        'Не удалось обменяться данными с MTFileTools.');
+                    wrapped.mtftUncertain = applying && sent;
+                    throw wrapped;
+                }
+                if (russian && !error.mtUiMessage && own(protocolMessagesRU, error.mtftCode))
+                    error.mtUiMessage = 'MTFileTools [' + error.mtftCode + ']: ' + protocolMessagesRU[error.mtftCode];
+                throw error;
+            } finally {
+                bytes = header = request = reply = null;
+                if (socket) try { socket.close(); } catch (ignoredClose) {}
+            }
+        }
+        return {
+            find:function (file, settings, id) { return call('findChangeFind', {id:String(id), path:file.fsName, settings:settings}); },
+            apply:function (file, settings, fingerprint, output, id) { return call('findChangeApply', {id:String(id), path:file.fsName, settings:settings, expectedMTEFSHA256:fingerprint, outputPath:output.fsName}); },
+            catalog:function (id) { return call('findChangeCatalog', {id:String(id || 'catalog'), path:String(publicationFolder)}); },
+            inspect:function (file, settings, offset, limit, filter, includeService, id) { return call('findChangeInspect', {id:String(id), path:file.fsName, settings:settings, offset:offset, limit:limit, filter:filter, includeService:includeService}); },
+            query:function (file, settings, query, offset, limit, id) { return call('findChangeQuery', {id:String(id), path:file.fsName, settings:settings, query:query, offset:offset, limit:limit}); },
+            plan:function (file, settings, fingerprint, action, id) { return call('findChangePlan', {id:String(id), path:file.fsName, settings:settings, expectedMTEFSHA256:fingerprint, action:action}); },
+            applyPlan:function (file, fingerprint, plan, planHash, output, id) { return call('findChangeApplyPlan', {id:String(id), path:file.fsName, expectedMTEFSHA256:fingerprint, plan:plan, planHash:planHash, outputPath:output.fsName}); },
+            clearCache:function () {}
+        };
+    }
+    return {createAdapter:createAdapter};
+}());

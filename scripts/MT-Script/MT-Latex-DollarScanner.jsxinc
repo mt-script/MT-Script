@@ -1,0 +1,133 @@
+/** Find the end of a LaTeX literal. -1 means no literal and -2 means an
+ * unterminated verbatim environment. */
+function MTLatexLiteralEnd(source,at) {
+    if(source.substr(at,6)==='\\begin') {
+        var begin=at+6,group,end;
+        while(begin<source.length) {
+            while(/[ \t\r\n]/.test(source.charAt(begin))) begin++;
+            if(source.charAt(begin)!=='%') break;
+            while(begin<source.length && !/[\r\n]/.test(source.charAt(begin))) begin++;
+        }
+        if(source.substr(begin,10)==='{verbatim}') group='{verbatim}';
+        else if(source.substr(begin,11)==='{verbatim*}') group='{verbatim*}';
+        else return -1;
+        var close='\\end'+group;
+        end=source.indexOf(close,begin+group.length);
+        return end<0?-2:end+close.length;
+    }
+    if(source.substr(at,5)!=='\\verb' || /[A-Za-z]/.test(source.charAt(at+5))) return -1;
+    var i=at+5;
+    // A literal space before '*' makes it the delimiter of unstarred \\verb.
+    while(/[\t\r\n]/.test(source.charAt(i))) i++;
+    if(source.charAt(i)==='*') i++;
+    while(/[ \t\r\n]/.test(source.charAt(i))) i++;
+    var delimiter=source.charAt(i),c;
+    if(!delimiter || /\s/.test(delimiter)) return -1;
+    for(i++;i<source.length;i++) {
+        c=source.charAt(i);
+        if(c===delimiter) return i+1;
+        if(c==='\r'||c==='\n') break;
+    }
+    return -1;
+}
+function MTScanDollarLatex(source, selectedWidth, boundary, includeEmpty, resumeAt, scanProgress, context) {
+    var left=boundary.dollarPrefix?boundary.dollarPrefix.length:0,right=left+source.length;
+    var text=left?boundary.dollarPrefix+source:source;
+    if(boundary.dollarAfter) text+='$';
+    function run(foreign, resumeAt) {
+        var out=[],i=resumeAt>=0?resumeAt:(!left&&boundary.escapedFirst?1:0);
+        var start=-1,width=0,comment=false,hasContent=false,groupDepth=0;
+        var c,n,tagWidth,verbEnd,checkpoint=i+8192,otherOpen=false,nested=[];
+        var foreignChain=-1,foreignEnd=-1,hiddenSelected=false,nestedProblem=-1;
+        function problem(kind, at, resume, opener) {
+            out.problem={kind:kind,at:Math.max(0,at-left)};
+            if(resume!==undefined) out.problem.resume=resume-left;
+            if(opener!==undefined) out.problem.opener=opener-left;
+            return out;
+        }
+        while(i<right) {
+            if(i>=checkpoint) {
+                if(scanProgress && !scanProgress(Math.max(0,i-left),source.length)) return null;
+                checkpoint=i+8192;
+            }
+            c=text.charAt(i);n=text.charAt(i+1);
+            if(comment) {if(c==='\r'||c==='\n') comment=false;i++;continue;}
+            if(width && c==='%') {comment=true;i++;continue;}
+            if(c==='\\') {
+                verbEnd=MTLatexLiteralEnd(text,i);
+                if(verbEnd===-2) return problem('literal',i);
+                if(verbEnd>=0) {if(width) hasContent=true;i=verbEnd;continue;}
+                if(n && !/[A-Za-z]/.test(n)) {if(width) hasContent=true;i+=2;continue;}
+            }
+            if(width && c==='{') groupDepth++;
+            else if(groupDepth && c==='}') {
+                if(nested.length && nested[nested.length-1]===groupDepth) {
+                    nested.pop();
+                    if(nestedProblem<0) nestedProblem=i;
+                }
+                groupDepth--;
+            }
+            // A text group in inline math can contain its own paired math shifts.
+            if(c==='$' && groupDepth && width===selectedWidth) {
+                if(nested.length && nested[nested.length-1]===groupDepth) nested.pop();
+                else nested.push(groupDepth);
+            }
+            if(c!=='$' || groupDepth) {
+                if(width && !hasContent && /\S/.test(c)) hasContent=true;
+                i++;continue;
+            }
+            tagWidth=n==='$'?2:1;
+            if(!width) {
+                if(tagWidth===2 && text.charAt(i+2)==='$' && text.charAt(i+3)!=='$') {
+                    if(!foreign && otherOpen) {i+=3-selectedWidth;otherOpen=false;continue;}
+                    if(i>=left) return problem('dollarRun',i,i+3);
+                }
+                if(tagWidth!==selectedWidth && !foreign) {i+=tagWidth;otherOpen=!otherOpen;continue;}
+                if(i+tagWidth>right) {
+                    if(tagWidth===selectedWidth) return problem('boundary',i);
+                    break;
+                }
+                if(i<left && i+tagWidth>left && tagWidth===selectedWidth) return problem('boundary',i);
+                if(tagWidth!==selectedWidth && (selectedWidth===1 || i!==foreignEnd)) {
+                    foreignChain=i;
+                    hiddenSelected=false;
+                }
+                start=i;width=tagWidth;hasContent=false;otherOpen=false;
+                i+=tagWidth;continue;
+            }
+            if(width===2 && tagWidth===1) {
+                if(width!==selectedWidth && i>=left) hiddenSelected=true;
+                hasContent=true;i++;continue;
+            }
+            // In active inline math the first $ closes it, even when a
+            // second $ immediately begins another display/inline delimiter.
+            if(width!==selectedWidth && tagWidth===selectedWidth && i>=left) hiddenSelected=true;
+            if(width===selectedWidth) {
+                if((i<left && i+width>left) || i+width>right) return problem('boundary',i);
+                if(start<left && i>=left) return problem('outsideMate',i);
+                // With the outer closing tag known, context scans can resume
+                // after a malformed formula outside the selected text.
+                if(nestedProblem>=0) return problem('group',nestedProblem,i+width,start);
+                if(start>=left && (hasContent || includeEmpty)) out.push({start:start-left,end:i+width-left,
+                    tag:text.substring(start,i+width),latex:text.substring(start+width,i),empty:!hasContent});
+            } else foreignEnd=i+width;
+            i+=width;width=0;start=-1;
+        }
+        if(width===selectedWidth && start>=left) return problem('oddDollar',start);
+        if(width && width!==selectedWidth && hiddenSelected)
+            out.retryFrom=selectedWidth===2?foreignChain:start;
+        return out;
+    }
+    var result=run(true,resumeAt),retry;
+    // A fallback ignores unpaired foreign delimiters. Only original pairs
+    // provide a conclusive boundary for starting a new, independent scan.
+    if(context && result) context.stablePairCount=result.length;
+    if(!result || result.retryFrom===undefined) return result;
+    // Recheck only the unfinished chain. Earlier, completed formulas keep
+    // their original delimiter roles, even if the chain includes raw prices.
+    retry=run(false,result.retryFrom);
+    if(!retry) return null;
+    result=result.concat(retry);
+    if(retry.problem) result.problem=retry.problem;
+    return result;
+}

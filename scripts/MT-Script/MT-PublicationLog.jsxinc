@@ -1,0 +1,71 @@
+﻿/* Policy for mt-script.log. Read the kit settings once per journal, before any append. */
+function MTCreatePublicationLogFilter(scriptFile) {
+    var mode = readMode(scriptFile);
+    return function(level, action) {
+        if (mode === 'DEBUG') return true;
+        if (mode === 'OFF') return false;
+        var severity = String(level || '').toUpperCase();
+        if (mode === 'PERF') return severity === 'PERF' || /^PERF_/i.test(String(action || ''));
+        if (severity === 'ERROR' || severity === 'FATAL') return true;
+        return mode === 'WARNINGS' && /^(WARN|WARNING)$/.test(severity);
+    };
+
+    function readMode(path) {
+        var file, opened = false, raw, lines, line, matched, section = '', value = '', i;
+        try {
+            var folder = new File(path).parent.fullName;
+            file = new File(folder + '/mtscript.ini');
+            if (!file.exists) return 'DEBUG';
+            file.encoding = 'BINARY';
+            if (!file.open('r')) return 'DEBUG';
+            opened = true;
+            file.encoding = 'BINARY';
+            if (!file.seek(0, 0)) return 'DEBUG';
+            raw = file.read();
+            if (file.error || raw.length !== file.length) return 'DEBUG';
+            lines = decode(raw).split(/\r\n|\r|\n/);
+            for (i = 0; i < lines.length; i++) {
+                line = trim(lines[i]);
+                if (!line || /^[;#]/.test(line)) continue;
+                matched = /^\[([^\]]+)\]\s*(?:[;#].*)?$/.exec(line);
+                if (matched) section = trim(matched[1]).toLowerCase();
+                else if (section === 'general') {
+                    matched = /^PublicationLogMode\s*=\s*(.*)$/i.exec(line);
+                    if (matched) value = trim(matched[1]);
+                }
+            }
+            value = trim(value.replace(/^"([^"]*)"$/, '$1').replace(/^'([^']*)'$/, '$1')).toUpperCase();
+            return /^(DEBUG|PERF|WARNINGS|ERRORS|OFF)$/.test(value) ? value : 'DEBUG';
+        } catch (ignored) {
+            // A logging preference must not prevent the script from running.
+            return 'DEBUG';
+        } finally {
+            if (opened) try { file.close(); } catch (ignoredClose) {}
+        }
+    }
+
+    function trim(value) {
+        return String(value).replace(/^\s+|\s+$/g, '');
+    }
+
+    function decode(raw) {
+        var bom = raw.substr(0, 2), start = 0, little, lo, hi, chars, i;
+        if (bom === '\xFF\xFE' || bom === '\xFE\xFF') {
+            start = 2;
+            little = bom === '\xFF\xFE';
+        } else if (raw.substr(0, 3) === '\xEF\xBB\xBF') return raw.substr(3);
+        else if (raw.length >= 2 && raw.charCodeAt(1) === 0) little = true;
+        else if (raw.length >= 2 && raw.charCodeAt(0) === 0) little = false;
+        else return raw; // Section, key and values are ASCII, including in legacy ANSI files.
+        if ((raw.length - start) % 2) return '';
+        lo = little ? 0 : 1;
+        hi = little ? 1 : 0;
+        chars = [];
+        for (i = start; i < raw.length; i += 2)
+            chars.push(String.fromCharCode(raw.charCodeAt(i + lo) | (raw.charCodeAt(i + hi) << 8)));
+        return chars.join('');
+    }
+}
+
+// Return the factory when loaded by an isolated app.doScript callback.
+MTCreatePublicationLogFilter;

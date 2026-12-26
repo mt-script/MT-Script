@@ -1,0 +1,27 @@
+# Only the prepared public documentation is tracked.
+/*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/README.ru.md
+!/NOTICE.md
+!/VERSION
+!/docs/
+/docs/**
+!/docs/**/
+!/docs/**/*.md
+!/docs/images/*.png
+!/docs/images/*.jpg
+!/docs/images/*.jpeg
+!/docs/images/*.webp
+!/docs/images/*.svg
+
+# Public ExtendScript snapshot; the full distribution stays on mtscript.ru.
+!/scripts/
+/scripts/**
+!/scripts/MT-Script/
+!/scripts/MT-Script/*.jsx
+!/scripts/MT-Script/*.jsxinc
+!/scripts/MT-Script/mt-script.version
+!/scripts/MT-Script/Picts/
+!/scripts/MT-Script/Picts/*.png

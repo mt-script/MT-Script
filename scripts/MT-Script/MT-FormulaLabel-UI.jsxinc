@@ -1,0 +1,308 @@
+﻿/* Progress and publication journal adapted from MT-Latex2MathType.jsx. */
+function MTFormulaLabelProgress(title, enabled, tr, audit) {
+    // MT-PROGRESS-THROTTLE-250: общий предел перерисовки для всех фаз.
+    var w = null, failed = false, closing = false, cancelRequested = false, cancellable = true;
+    var lastCompleted = 0, logicalTotal = 0, lastPaint = 0;
+    var paintedPhase = null, paintedPath = null, paintedTotal = -1, paintedCompleted = -1;
+    var paintedCount = null, paintedVisible = null;
+    function warn(error) {
+        try {
+            audit('WARN', 'PROGRESS_UI', title, String(error));
+        } catch (ignoredProgressLog) {}
+    }
+    function requestCancel() {
+        if (!cancellable || cancelRequested) return;
+        cancelRequested = true;
+        if (w) try {
+            w.cancelButton.enabled = false;
+            w.phaseText.text = tr('Stopping after the current step', 'Остановка после текущего этапа');
+        } catch (progressError) { warn(progressError); }
+    }
+    function close() {
+        var old = w;
+        w = null;
+        closing = true;
+        if (old) try { old.close(); }
+        catch (closeError) { w = old; failed = true; warn(closeError); }
+        lastCompleted = 0;
+        logicalTotal = 0;
+        lastPaint = 0;
+        paintedPhase = null;
+        paintedPath = null;
+        paintedTotal = -1;
+        paintedCompleted = -1;
+        paintedCount = null;
+        paintedVisible = null;
+    }
+    function update(phase, completed, total, path, force) {
+        if (!enabled || failed || cancelRequested) return;
+        try {
+            total = Math.max(0, Number(total) || 0);
+            completed = Math.max(0, Math.min(total, Number(completed) || 0));
+            lastCompleted = completed;
+            logicalTotal = total;
+            var now = new Date().getTime();
+            var elapsed = now - lastPaint;
+            if (w && !force && elapsed >= 0 && elapsed < 250) return;
+            if (!w) {
+                closing = false;
+                w = new Window('palette', title, undefined, {closeButton: false});
+                w.orientation = 'column';
+                w.alignChildren = ['fill', 'top'];
+                w.onClose = function() { return closing; };
+                w.phaseText = w.add('statictext', undefined, '');
+                w.phaseText.preferredSize = [520, 24];
+                w.fileText = w.add('statictext', undefined, '');
+                w.fileText.preferredSize = [520, 22];
+                w.bar = w.add('progressbar', undefined);
+                w.bar.preferredSize = [520, 18];
+                w.countText = w.add('statictext', undefined, '');
+                w.countText.preferredSize = [520, 22];
+                w.cancelButton = w.add('button', undefined, tr('Cancel', 'Отмена'));
+                w.cancelButton.enabled = cancellable;
+                w.cancelButton.onClick = function() {
+                    if (w && !closing) requestCancel();
+                };
+            }
+            // Нативный File читается только тогда, когда UI действительно обновляется.
+            var pathText = path ? File.decode(new File(path).name) : '';
+            var countText = total ? completed + ' / ' + total + ' (' + Math.floor(completed * 100 / total) + '%)' :
+                tr('Please wait', 'Пожалуйста, подождите');
+            var visible = total > 0;
+            var maxValue = Math.max(1, total);
+            if (phase !== paintedPhase) w.phaseText.text = phase;
+            if (pathText !== paintedPath) w.fileText.text = pathText;
+            if (maxValue !== Math.max(1, paintedTotal)) {
+                // Сначала уменьшаем значение, если новый максимум меньше старого значения.
+                if (paintedCompleted > maxValue) { w.bar.value = 0; paintedCompleted = 0; }
+                w.bar.maxvalue = maxValue;
+            } else if (paintedTotal < 0) w.bar.maxvalue = maxValue;
+            if (completed !== paintedCompleted) w.bar.value = completed;
+            if (visible !== paintedVisible) w.bar.visible = visible;
+            if (countText !== paintedCount) w.countText.text = countText;
+            if (!w.visible) { w.show(); w.active = true; }
+            if (w.visible) w.update();
+            lastPaint = new Date().getTime();
+            paintedPhase = phase;
+            paintedPath = pathText;
+            paintedTotal = total;
+            paintedCompleted = completed;
+            paintedCount = countText;
+            paintedVisible = visible;
+        } catch (progressError) {
+            failed = true;
+            close();
+            warn(progressError);
+        }
+    }
+    return {update: update, close: close, requestCancel: requestCancel, cancelled: function() { return cancelRequested; },
+        finish: function() {
+            cancellable = false;
+            if (w) try { if (w.cancelButton) w.cancelButton.enabled = false; }
+            catch (progressError) { warn(progressError); }
+        }};
+}
+
+function MTFormulaLabelJournal(scriptFile, runId) {
+    var scriptName = File.decode(scriptFile.name);
+    var logAllows = MTCreatePublicationLogFilter(scriptFile.fullName);
+    var documentFolder = '';
+    var commonLog = '';
+    var failedWrite = false;
+    var sequence = 0;
+    var writingLog = false;
+    var finished = false;
+    var LIMIT = 100 * 1024 * 1024;
+
+    function property(value, name) {
+        try {
+            return value === null || value === undefined ? undefined : value[name];
+        } catch (ignored) {
+            return undefined;
+        }
+    }
+
+    function string(value) {
+        try {
+            return value === null || value === undefined ? '' : String(value);
+        } catch (ignored) {
+            return '[unavailable]';
+        }
+    }
+
+    function errorInfo(original) {
+        var result = string(property(original, 'message')) || string(original);
+        var names = ['name', 'number', 'line', 'fileName'];
+        var i, value;
+        for (i = 0; i < names.length; i++) {
+            value = property(original, names[i]);
+            if (value !== null && value !== undefined && string(value) !== '') {
+                result += '\n' + names[i] + ': ' + string(value);
+            }
+        }
+        return result;
+    }
+
+    function protect(callback) {
+        return function() {
+            try {
+                return callback.apply(null, arguments);
+            } catch (ignored) {
+                return '';
+            }
+        };
+    }
+
+    function pad(value, width) {
+        var result = string(value);
+        while (result.length < width) result = '0' + result;
+        return result;
+    }
+
+    function timestamp() {
+        var date = new Date();
+        var zone = -date.getTimezoneOffset();
+        var absolute = Math.abs(zone);
+        return date.getFullYear() + '-' + pad(date.getMonth() + 1, 2) + '-' +
+            pad(date.getDate(), 2) + 'T' + pad(date.getHours(), 2) + ':' +
+            pad(date.getMinutes(), 2) + ':' + pad(date.getSeconds(), 2) + '.' +
+            pad(date.getMilliseconds(), 3) + (zone < 0 ? '-' : '+') +
+            pad(Math.floor(absolute / 60), 2) + ':' + pad(absolute % 60, 2);
+    }
+
+    function writeFile(path, data) {
+        var file = new File(path);
+        var opened = false, problem = '', ok;
+        try {
+            file.encoding = 'UTF-8';
+            if (!file.open('a')) throw Error('Open log: ' + file.fsName + '; ' + file.error);
+            opened = true;
+            file.encoding = 'UTF-8';
+            file.error = '';
+            ok = file.write(data);
+            if (!ok || file.error) problem = 'Write log: ' + file.fsName + '; ' + file.error;
+        } catch (writeError) {
+            problem = errorInfo(writeError);
+        } finally {
+            if (opened) {
+                try {
+                    if (!file.close()) problem += '\nClose log: ' + file.fsName + '; ' + file.error;
+                } catch (closeError) {
+                    problem += '\n' + errorInfo(closeError);
+                }
+            }
+        }
+        if (problem) throw Error(problem);
+    }
+
+    function utf8Size(text) {
+        var count = 0, i, code;
+        for (i = 0; i < text.length; i++) {
+            code = text.charCodeAt(i);
+            if (code < 128) count++;
+            else if (code < 2048) count += 2;
+            else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length &&
+                text.charCodeAt(i + 1) >= 0xdc00 && text.charCodeAt(i + 1) <= 0xdfff) {
+                count += 4;
+                i++;
+            } else count += 3;
+        }
+        return count;
+    }
+
+    function appendCommon(path, line) {
+        var folder = new File(path).parent;
+        var lockPath = folder.fullName + '/mt-script.log.lock';
+        var candidate = new Folder(folder.fullName + '/mt-script.log.claim-' + runId + '-' + sequence);
+        var ownsLogLock = false, log, backup;
+        try {
+            if (!candidate.create()) throw Error('Cannot create log lock: ' + candidate.error);
+            if (!candidate.rename('mt-script.log.lock')) return false;
+            ownsLogLock = true;
+            log = new File(path);
+            var bytes = utf8Size(line) + 3;
+            if (bytes > LIMIT) throw Error('Log record exceeds 100 MiB.');
+            if (log.exists && log.length + bytes > LIMIT) {
+                backup = new File(folder.fullName + '/mt-script.bak');
+                if (backup.exists && !backup.remove()) throw Error('Cannot remove log backup: ' + backup.error);
+                if (!log.rename('mt-script.bak')) throw Error('Cannot rotate log: ' + log.error);
+            }
+            writeFile(path, line);
+            return true;
+        } finally {
+            try {
+                if (ownsLogLock) new Folder(lockPath).remove();
+                else if (candidate.exists) candidate.remove();
+            } catch (ignoredUnlock) {}
+        }
+    }
+
+    function bind(doc) {
+        if (!doc) return;
+        var folder = property(doc, 'filePath');
+        var path = string(property(folder, 'fullName'));
+        if (!path || !new Folder(path).exists) return;
+        if (path !== documentFolder) {
+            documentFolder = path;
+            commonLog = '';
+        }
+    }
+
+    function write(level, action, subject, detail) {
+        if (!logAllows(level, action)) return true;
+        if (writingLog) return false;
+        writingLog = true;
+        try {
+            sequence++;
+            var line = timestamp() + ' [' + scriptName + '] [' + string(level) + '] [run=' + runId +
+                '] [seq=' + sequence + '] ' + string(action) + ' | ' + string(subject) + ' | ' + string(detail);
+            line = line.replace(/\r\n|\r|\n/g, '\\n').replace(/\t/g, '\\t') + '\r\n';
+            var paths = [], candidate, duplicate, i, j;
+            if (documentFolder) paths.push(documentFolder + '/mt-script.log');
+            try { paths.push(Folder.userData.fullName + '/mt-script.log'); } catch (ignoredUserData) {}
+            try { paths.push(Folder.temp.fullName + '/mt-script.log'); } catch (ignoredTemp) {}
+            for (i = 0; i < paths.length; i++) {
+                candidate = paths[i];
+                duplicate = false;
+                for (j = 0; j < i; j++) if (paths[j] === candidate) duplicate = true;
+                if (duplicate) continue;
+                try {
+                    if (appendCommon(candidate, line)) {
+                        commonLog = candidate;
+                        return true;
+                    }
+                } catch (ignoredWrite) {}
+            }
+            failedWrite = true;
+            return false;
+        } finally {
+            writingLog = false;
+        }
+    }
+
+    function error(action, original) {
+        return write('ERROR', action, '', errorInfo(original));
+    }
+
+    function path() {
+        return commonLog ? new File(commonLog).fsName : '';
+    }
+
+    function finish() {
+        if (finished) return;
+        finished = true;
+        write('END', 'SCRIPT_EXIT', '', '');
+    }
+
+    var api = {
+        bind: protect(bind),
+        write: protect(write),
+        allows: function(level, action) { return logAllows(level, action); },
+        error: protect(error),
+        errorInfo: protect(errorInfo),
+        path: protect(path),
+        finish: protect(finish),
+        failed: function() { return failedWrite; }
+    };
+    return api;
+}
